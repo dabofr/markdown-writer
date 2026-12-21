@@ -51,6 +51,11 @@ pub enum Command {
     View(Mode),
     Outline,
     Dark,
+    LineNumbers,
+    MaxTableLinesEnabled,
+    MaxTableLines(u8),
+    MinTableFontEnabled,
+    MinTableFont(u8),
     Font(Face),
     Bigger,
     Smaller,
@@ -63,6 +68,11 @@ pub struct State<'a> {
     pub mode: Mode,
     pub outline: bool,
     pub dark: bool,
+    pub line_numbers: bool,
+    pub max_table_lines_enabled: bool,
+    pub max_table_lines: u8,
+    pub min_table_font_enabled: bool,
+    pub min_table_font: u8,
     pub face: Face,
     pub recent: &'a [PathBuf],
     pub can_undo: bool,
@@ -105,6 +115,11 @@ pub struct MacMenu {
     fonts: Vec<(Face, CheckMenuItem)>,
     outline: CheckMenuItem,
     dark: CheckMenuItem,
+    line_numbers: CheckMenuItem,
+    max_table_lines_enabled: CheckMenuItem,
+    max_table_lines: Vec<(u8, CheckMenuItem)>,
+    min_table_font_enabled: CheckMenuItem,
+    min_table_fonts: Vec<(u8, CheckMenuItem)>,
     undo: MenuItem,
     redo: MenuItem,
     recent_menu: Submenu,
@@ -238,10 +253,21 @@ impl MacMenu {
         ];
         let outline = it.check("Show Outline", None, Command::Outline);
         let dark = it.check("Dark Theme", None, Command::Dark);
+        let line_numbers = it.check("Show Line Numbers", None, Command::LineNumbers);
+        let tables = Submenu::new("Table Layout", true);
+        let max_table_lines_enabled = it.check("Limit Maximum Lines", None, Command::MaxTableLinesEnabled);
+        let max_table_lines = (1u8..=12).map(|n| (n, it.check(&format!("Maximum Lines: {n}"), None, Command::MaxTableLines(n)))).collect::<Vec<_>>();
+        let min_table_font_enabled = it.check("Minimum Font", None, Command::MinTableFontEnabled);
+        let min_table_fonts = (6u8..=14).map(|n| (n, it.check(&format!("Minimum Font: {n} pt"), None, Command::MinTableFont(n)))).collect::<Vec<_>>();
+        tables.append(&max_table_lines_enabled).ok();
+        for (_, item) in &max_table_lines { tables.append(item).ok(); }
+        tables.append(&sep()).ok();
+        tables.append(&min_table_font_enabled).ok();
+        for (_, item) in &min_table_fonts { tables.append(item).ok(); }
         for (_, v) in &views {
             view.append(v).ok();
         }
-        view.append_items(&[&sep(), &outline, &dark, &sep()]).ok();
+        view.append_items(&[&sep(), &outline, &dark, &line_numbers, &tables, &sep()]).ok();
         for (_, f) in &fonts {
             view.append(f).ok();
         }
@@ -287,6 +313,11 @@ impl MacMenu {
             fonts,
             outline,
             dark,
+            line_numbers,
+            max_table_lines_enabled,
+            max_table_lines,
+            min_table_font_enabled,
+            min_table_fonts,
             undo,
             redo,
             recent_menu,
@@ -315,6 +346,11 @@ impl MacMenu {
         }
         tick(&self.outline, s.outline);
         tick(&self.dark, s.dark);
+        tick(&self.line_numbers, s.line_numbers);
+        tick(&self.max_table_lines_enabled, s.max_table_lines_enabled);
+        for (size, item) in &self.max_table_lines { tick(item, *size == s.max_table_lines); }
+        tick(&self.min_table_font_enabled, s.min_table_font_enabled);
+        for (size, item) in &self.min_table_fonts { tick(item, *size == s.min_table_font); }
         // A greyed-out item leaves its key to the window, so undo still works
         // in the find box when the document has nothing to undo.
         if self.undo.is_enabled() != s.can_undo {

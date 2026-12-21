@@ -5,6 +5,7 @@ mod edit;
 mod find;
 mod fonts;
 mod history;
+mod instance;
 #[cfg(target_os = "macos")]
 mod macmenu;
 #[cfg(target_os = "macos")]
@@ -12,7 +13,9 @@ mod macopen;
 mod markdown;
 mod pdf;
 mod recent;
+mod settings;
 mod style;
+mod table;
 
 use std::path::PathBuf;
 
@@ -26,7 +29,7 @@ fn window_icon() -> Option<eframe::egui::IconData> {
     })
 }
 
-fn main() -> eframe::Result {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut screenshot: Option<PathBuf> = None;
     let mut open: Vec<PathBuf> = Vec::new();
     let mut start = app::Startup::default();
@@ -48,6 +51,14 @@ fn main() -> eframe::Result {
             open.push(PathBuf::from(a));
         }
     }
+    let instance = if screenshot.is_none() && start.export_pdf.is_none() {
+        match instance::Instance::start(&open)? {
+            instance::Start::Primary(instance) => Some(instance),
+            instance::Start::Forwarded => return Ok(()),
+        }
+    } else {
+        None
+    };
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Markdown Writer")
@@ -88,6 +99,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Markdown Writer",
         options,
-        Box::new(move |cc| Ok(Box::new(app::EditorApp::new(cc, open, screenshot, start)))),
-    )
+        Box::new(move |cc| Ok(Box::new(app::EditorApp::new(cc, open, screenshot, start, instance)))),
+    )?;
+    Ok(())
 }
