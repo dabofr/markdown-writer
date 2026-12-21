@@ -142,6 +142,29 @@ pub fn lines(text: &str) -> Vec<LineInfo> {
         byte += raw.len() + 1;
         chr += char_len + 1;
     }
+    let mut i = 0;
+    while i + 1 < out.len() {
+        let current = &text[out[i].range.clone()];
+        let next = &text[out[i + 1].range.clone()];
+        if !matches!(out[i].kind, LineKind::Code | LineKind::Fence)
+            && !matches!(out[i + 1].kind, LineKind::Code | LineKind::Fence)
+            && !pipe_positions(current).is_empty()
+            && is_table_divider(next)
+        {
+            out[i].kind = LineKind::Table;
+            out[i + 1].kind = LineKind::Table;
+            i += 2;
+            while i < out.len()
+                && !matches!(out[i].kind, LineKind::Code | LineKind::Fence)
+                && !pipe_positions(&text[out[i].range.clone()]).is_empty()
+            {
+                out[i].kind = LineKind::Table;
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
     out
 }
 
@@ -578,11 +601,31 @@ pub fn inline_html(s: &str) -> String {
     o
 }
 
+pub fn table_cell_ranges(line: &str) -> Vec<Range<usize>> {
+    let pipes = pipe_positions(line);
+    let leading = pipes.first().copied().filter(|p| line[..*p].trim().is_empty());
+    let trailing = pipes
+        .last()
+        .copied()
+        .filter(|p| line[*p + 1..].trim().is_empty() && Some(*p) != leading);
+    let mut start = leading.map(|p| p + 1).unwrap_or(0);
+    let mut cells = Vec::new();
+    for pipe in pipes {
+        if Some(pipe) == leading || Some(pipe) == trailing {
+            continue;
+        }
+        cells.push(start..pipe);
+        start = pipe + 1;
+    }
+    cells.push(start..trailing.unwrap_or(line.len()));
+    cells
+}
+
 fn table_cells(line: &str) -> Vec<String> {
-    let t = line.trim();
-    let t = t.strip_prefix('|').unwrap_or(t);
-    let t = t.strip_suffix('|').unwrap_or(t);
-    t.split('|').map(|c| c.trim().to_string()).collect()
+    table_cell_ranges(line)
+        .into_iter()
+        .map(|r| line[r].trim().to_string())
+        .collect()
 }
 
 pub fn is_table_divider(line: &str) -> bool {
@@ -757,5 +800,17 @@ mod tests {
         assert_eq!(classify("12. item", false).0, LineKind::Ordered);
         assert_eq!(classify("---", false).0, LineKind::Rule);
         assert_eq!(classify("> q", false).0, LineKind::Quote);
+    }
+
+    #[test]
+    fn pipe_tables_allow_optional_outer_pipes_and_escaped_pipes() {
+        let text = "Name | Note\n--- | ---\nalpha | one \\| two\n";
+        let ls = lines(text);
+        assert!(ls.iter().take(3).all(|l| l.kind == LineKind::Table));
+        assert_eq!(table_cells("alpha | one \\| two"), ["alpha", "one \\| two"]);
+        assert!(is_table_divider("--- | ---"));
+        let html = to_html(text, "test");
+        assert!(html.contains("<tr><th>Name</th><th>Note</th></tr>"));
+        assert!(html.contains("<tr><td>alpha</td><td>one | two</td></tr>"));
     }
 }

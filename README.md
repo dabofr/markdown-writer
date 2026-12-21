@@ -8,11 +8,11 @@ A desktop Markdown editor written in Rust, built on [egui](https://github.com/em
 
 - **Three views** (switch with `Cmd/Ctrl + /` or the View menu):
   - **Visual**: WYSIWYG editing with the Markdown symbols hidden. The cursor steps over them, and Backspace and Delete handle them for you.
-  - **Markdown source**: the raw text with light syntax colouring.
+  - **Markdown source**: the raw text with light syntax colouring. Line numbers can be toggled from the View menu in both editable views.
   - **Reading**: the finished page, read-only.
 - **Formatting**: bold, italic, strikethrough, inline code, links, headings 1–4, bulleted, numbered and to-do lists, quotes, code blocks and divider lines.
 - **Lists that behave like a word processor**: Enter continues a list and ends it on an empty item. Tab and Shift+Tab nest and un-nest items. Clicking a check box ticks a to-do item.
-- **Tables**: insert a table, Tab between cells, Enter adds a row, and the Insert menu adds rows and columns.
+- **Tables**: insert a table, Tab between cells, Enter adds a row, and the Insert menu adds rows and columns. Wide tables can be scaled down to fit the page from the View menu.
 - **Pictures**: insert PNG, JPEG or GIF images, which are shown inline.
 - **Find and replace**: a find bar above the page highlights every match as you type and counts them. It can match case or whole words only, and replaces one match at a time or all of them. It searches the current tab.
 - **Undo and redo**: takes back any change, typed or made with the toolbar, menus, list keys or find and replace. Typing is undone a word at a time. Each tab has its own history.
@@ -21,7 +21,7 @@ A desktop Markdown editor written in Rust, built on [egui](https://github.com/em
   - **PDF** (A4): uses the same layout as the screen, with the real fonts embedded so text stays sharp and selectable. The PDF writer is part of this project, with no external PDF library.
   - **Web page**: a self-contained HTML file.
 - **Appearance**: light and dark themes, sans-serif (default) or serif font, and a text size from 12 to 26. Proper bold and italic faces are loaded from the system fonts (Georgia and similar on macOS and Windows, DejaVu or Liberation on Linux). If none are found, egui's built-in font is used.
-- **Tabs**: open several documents at once, each in its own tab with its own cursor, undo history and scroll position. A dot marks a tab with unsaved changes. Middle-click or × closes a tab, and quitting asks about each unsaved document in turn. Opening a file that's already open switches to its tab.
+- **Tabs**: open several documents at once, each in its own tab with its own cursor, undo history and scroll position. Opening a Markdown file while the app is running sends it to the existing window; a file that's already open switches to its tab. A dot marks a tab with unsaved changes. Middle-click or × closes a tab, and quitting asks about each unsaved document in turn.
 - **Files**: New, Open (several files at once), Save, Save As, a recent documents list (the last 10), drag-and-drop to open, and a warning before unsaved changes are lost.
 
 ## Building and running

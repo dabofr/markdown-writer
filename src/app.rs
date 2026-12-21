@@ -5,7 +5,9 @@ use crate::fonts::{self, Available, Face};
 use crate::markdown::{self, LineKind};
 use crate::pdf;
 use crate::recent;
-use crate::style::{self, Deco, Env, Look, Mode, Palette};
+use crate::settings::{self, Settings};
+use crate::style::{self, Deco, Env, Look, Mode, Palette, TableLayout};
+use crate::table;
 use eframe::egui::{
     self, text::CCursor, text::CCursorRange, text::LayoutJob, Align, Align2, Color32, ColorImage, CornerRadius, FontId,
     Frame, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke,
@@ -218,7 +220,16 @@ pub struct EditorApp {
     dark: bool,
     face: Face,
     size: f32,
+    /// Uniform scale for the whole document page, independent of text size.
+    page_zoom: f32,
     show_outline: bool,
+    show_line_numbers: bool,
+    table_layout: TableLayout,
+    min_table_font: f32,
+    max_table_lines_enabled: bool,
+    max_table_lines: usize,
+    min_table_font_enabled: bool,
+    saved_settings: Settings,
     fonts: Available,
     pending: Option<Pending>,
     allow_close: bool,
@@ -234,6 +245,8 @@ pub struct EditorApp {
     recent: Vec<PathBuf>,
     /// Picture-taking or test export: don't touch the recent list.
     quiet: bool,
+    /// Holds the cross-process lock and receives file-open requests.
+    instance: Option<crate::instance::Instance>,
     /// The menus in the bar at the top of the screen.
     #[cfg(target_os = "macos")]
     mac_menu: crate::macmenu::MacMenu,
@@ -243,11 +256,19 @@ pub struct EditorApp {
 }
 
 impl EditorApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, open: Vec<PathBuf>, screenshot: Option<PathBuf>, start: Startup) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        open: Vec<PathBuf>,
+        screenshot: Option<PathBuf>,
+        start: Startup,
+        instance: Option<crate::instance::Instance>,
+    ) -> Self {
         let fonts = fonts::install(&cc.egui_ctx);
         #[cfg(target_os = "macos")]
         crate::macopen::set_waker(&cc.egui_ctx);
         let quiet = screenshot.is_some() || start.export_pdf.is_some();
+        let saved_settings = settings::load();
+        let dark = start.dark || saved_settings.dark;
         let mut app = Self {
             docs: vec![Doc::new(0, SAMPLE.to_string(), None)],
             active: 0,
@@ -258,10 +279,18 @@ impl EditorApp {
                 Some("reading") => Mode::Reading,
                 _ => Mode::Live,
             },
-            dark: start.dark,
+            dark,
             face: Face::Sans,
             size: 17.0,
+            page_zoom: 1.0,
             show_outline: true,
+            show_line_numbers: true,
+            table_layout: TableLayout::Fit,
+            min_table_font: saved_settings.min_table_font as f32,
+            max_table_lines_enabled: saved_settings.max_table_lines_enabled,
+            max_table_lines: saved_settings.max_table_lines as usize,
+            min_table_font_enabled: saved_settings.min_table_font_enabled,
+            saved_settings,
             fonts,
             pending: None,
             allow_close: false,
@@ -284,11 +313,15 @@ impl EditorApp {
             export_pdf: start.export_pdf,
             recent: recent::load(),
             quiet,
+            instance,
             #[cfg(target_os = "macos")]
             mac_menu: crate::macmenu::MacMenu::install(&cc.egui_ctx),
             #[cfg(target_os = "macos")]
             menu_queue: Vec::new(),
         };
+        if let Some(instance) = &app.instance {
+            instance.set_waker(&cc.egui_ctx);
+        }
         let mut all_ok = true;
         for p in open {
             all_ok &= app.open_path(&cc.egui_ctx, p);
@@ -519,10 +552,10 @@ impl EditorApp {
             measure: &measure,
             images: &sizes,
         };
-        let job = style::layout(&doc.text, &look, Mode::Reading, wrap, &env);
+        let job = style::layout(&doc.text, &look, Mode::Reading, wrap, TableLayout::Fit, 8.0, &env);
         let galley = ctx.fonts_mut(|f| f.layout_job(job));
         let lines = markdown::lines(&doc.text);
-        let decos = style::decorations(&doc.text, &lines, &galley, Pos2::ZERO, wrap, &look, Mode::Reading, &sizes);
+        let decos = style::decorations(&doc.text, &lines, &galley, Pos2::ZERO, wrap, &look, Mode::Reading, &sizes, true);
         let imgs: HashMap<String, Arc<ColorImage>> = doc
             .pictures
             .iter()
@@ -1178,6 +1211,22 @@ impl EditorApp {
         }
     }
 
+    fn persist_settings(&mut self) {
+        if self.quiet { return; }
+        let current = Settings {
+            dark: self.dark,
+            table_layout: TableLayout::Fit,
+            min_table_font: self.min_table_font.round().clamp(6.0, 14.0) as u8,
+            max_table_lines_enabled: self.max_table_lines_enabled,
+            max_table_lines: self.max_table_lines.clamp(1, 12) as u8,
+            min_table_font_enabled: self.min_table_font_enabled,
+        };
+        if current != self.saved_settings {
+            settings::save(&current);
+            self.saved_settings = current;
+        }
+    }
+
     fn apply_visuals(&mut self, ctx: &egui::Context) {
         if self.applied_dark == Some(self.dark) {
             return;
@@ -1280,6 +1329,11 @@ impl EditorApp {
             C::View(m) => self.mode = m,
             C::Outline => self.show_outline = !self.show_outline,
             C::Dark => self.dark = !self.dark,
+            C::LineNumbers => self.show_line_numbers = !self.show_line_numbers,
+            C::MaxTableLinesEnabled => self.max_table_lines_enabled = !self.max_table_lines_enabled,
+            C::MaxTableLines(size) => self.max_table_lines = size as usize,
+            C::MinTableFontEnabled => self.min_table_font_enabled = !self.min_table_font_enabled,
+            C::MinTableFont(size) => self.min_table_font = size as f32,
             C::Font(f) => self.face = f,
             C::Bigger => self.size = (self.size + 1.0).min(26.0),
             C::Smaller => self.size = (self.size - 1.0).max(12.0),
@@ -1443,6 +1497,30 @@ impl EditorApp {
                 ui.separator();
                 ui.checkbox(&mut self.show_outline, "Show outline");
                 ui.checkbox(&mut self.dark, "Dark theme");
+                ui.checkbox(&mut self.show_line_numbers, "Show line numbers");
+                ui.menu_button("Table layout", |ui| {
+                    ui.checkbox(&mut self.max_table_lines_enabled, "Max lines");
+                    ui.add_enabled_ui(self.max_table_lines_enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("?").clicked() {
+                                self.max_table_lines = self.max_table_lines.saturating_sub(1).max(1);
+                            }
+                            ui.add_sized(
+                                Vec2::new(28.0, ui.spacing().interact_size.y),
+                                egui::Label::new(RichText::new(self.max_table_lines.to_string()).strong()).selectable(false),
+                            );
+                            if ui.small_button("+").clicked() {
+                                self.max_table_lines = (self.max_table_lines + 1).min(12);
+                            }
+                            ui.label("lines");
+                        });
+                    });
+                    ui.separator();
+                    ui.checkbox(&mut self.min_table_font_enabled, "Minimum font");
+                    ui.add_enabled_ui(self.min_table_font_enabled, |ui| {
+                        ui.add(egui::Slider::new(&mut self.min_table_font, 6.0..=14.0).step_by(1.0).suffix(" pt"));
+                    });
+                });
                 ui.separator();
                 ui.radio_value(&mut self.face, Face::Serif, "Serif font");
                 ui.radio_value(&mut self.face, Face::Sans, "Sans-serif font");
@@ -1529,9 +1607,19 @@ impl EditorApp {
                 if ui.add(egui::Button::new(dark_label).min_size(Vec2::new(30.0, 26.0))).on_hover_text("Light / dark theme").clicked() {
                     self.dark = !self.dark;
                 }
-                if ui
-                    .add(egui::Button::new("⬇ PDF").min_size(Vec2::new(30.0, 26.0)))
-                    .on_hover_text("Export as PDF  (Ctrl/⌘ P)")
+                if ui.add(egui::Button::new("-").min_size(Vec2::new(26.0, 26.0)))
+                    .on_hover_text("Zoom out (Ctrl + mouse wheel down)").clicked()
+                {
+                    self.page_zoom = (self.page_zoom - 0.1).max(0.5);
+                }
+                ui.label(RichText::new(format!("{}%", (self.page_zoom * 100.0).round() as u32)).size(12.0));
+                if ui.add(egui::Button::new("+").min_size(Vec2::new(26.0, 26.0)))
+                    .on_hover_text("Zoom in (Ctrl + mouse wheel up)").clicked()
+                {
+                    self.page_zoom = (self.page_zoom + 0.1).min(2.0);
+                }
+                if ui.add(egui::Button::new("PDF").min_size(Vec2::new(30.0, 26.0)))
+                    .on_hover_text("Export as PDF  (Ctrl/Command P)")
                     .clicked()
                 {
                     self.export_pdf(&ctx, None);
@@ -1631,87 +1719,159 @@ impl EditorApp {
     }
 
     fn page(&mut self, ui: &mut egui::Ui) {
+        // Ctrl + wheel scales the complete page, independently of text size.
+        let over_page = ui.rect_contains_pointer(ui.max_rect());
+        let zoom_delta: f32 = ui.input_mut(|i| {
+            if !over_page { return 0.0; }
+            // Windows sends Ctrl+wheel as a MouseWheel event with its own
+            // modifier snapshot. Read it directly, before ScrollArea handles it.
+            let mut delta = 0.0;
+            for event in &i.raw.events {
+                if let egui::Event::MouseWheel { delta: wheel, modifiers, .. } = event {
+                    if modifiers.ctrl { delta += wheel.y; }
+                }
+            }
+            if delta != 0.0 {
+                i.smooth_scroll_delta = Vec2::ZERO;
+                i.raw.events.retain(|event| !matches!(event,
+                    egui::Event::MouseWheel { modifiers, .. } if modifiers.ctrl
+                ));
+            }
+            delta
+        });
+        if zoom_delta != 0.0 {
+            self.page_zoom = (self.page_zoom + zoom_delta.signum() * 0.05).clamp(0.5, 2.0);
+        }
+        let zoom = self.page_zoom;
         let ctx = ui.ctx().clone();
-        let look = self.look();
+        let mut look = self.look();
+        look.size *= zoom;
+        look.unit *= zoom;
         let p = look.palette;
         let mode = self.mode;
+        let show_line_numbers = self.show_line_numbers;
+        let table_layout = self.table_layout;
+        let min_table_font = self.min_table_font;
         let search = (self.find.open && !self.find.query.is_empty()).then(|| (self.find.query.clone(), self.find.opts));
         let anchor = self.find_anchor(&ctx);
         let doc = &mut self.docs[self.active];
         let id = doc.editor_id();
         doc.ensure_pictures(&ctx);
         let sizes = doc.picture_sizes();
+        let measure = |job: LayoutJob| ctx.fonts_mut(|f| f.layout_job(job)).size().x;
+        let env = Env { measure: &measure, images: &sizes };
         let prev_cursor = doc.selection(&ctx).1;
         let text_before = doc.text.len();
 
         let viewport_h = ui.available_height();
+        let viewport_w = ui.available_width();
         // Each tab keeps its own scroll position.
-        let mut area = egui::ScrollArea::vertical().id_salt(("page-scroll", doc.id)).auto_shrink([false, false]);
+        let mut area = egui::ScrollArea::both().id_salt(("page-scroll", doc.id)).auto_shrink([false, false]);
         if std::mem::take(&mut doc.scroll_top) {
             area = area.vertical_scroll_offset(0.0);
         }
         area.show(ui, |ui| {
-                let avail = ui.available_width();
-                let page_w = (avail - 64.0).clamp(320.0, 860.0);
-                let side = ((avail - page_w) / 2.0).max(0.0);
-                let pad_x: i8 = if page_w > 600.0 { 64 } else { 28 };
-                let content_w = page_w - 2.0 * pad_x as f32;
-                ui.add_space(24.0);
+                let avail = viewport_w;
+                // Preserve the 100% layout and scale its physical size.
+                let page_w = (avail - 64.0).clamp(320.0, 860.0) * zoom;
+                let pad_x = if page_w > 600.0 * zoom { 64.0 * zoom } else { 28.0 * zoom };
+                let content_w = page_w - 2.0 * pad_x;
+                let line_number_width = if mode == Mode::Reading || !show_line_numbers {
+                    0.0
+                } else {
+                    let digits = doc.text.split('\n').count().to_string().len();
+                    digits as f32 * look.size * 0.62 + 20.0 * zoom
+                };
+                let editor_wrap_width = (content_w - line_number_width).max(120.0 * zoom);
+                let measure_cell = |value: &str, font: f32| {
+                    let mut job = LayoutJob::default();
+                    job.append(value, 0.0, egui::TextFormat::simple(FontId::new(font, fonts::family(look.face, false, false)), p.text));
+                    ctx.fonts_mut(|f| f.layout_job(job)).size().x
+                };
+                let table_blocks = if mode == Mode::Source { Vec::new() } else { table::layout_blocks(&doc.text, editor_wrap_width, look.size, (look.size * 1.55).round(), table::TableOptions { max_lines: self.max_table_lines_enabled.then_some(self.max_table_lines), min_font: self.min_table_font_enabled.then_some(self.min_table_font) }, &measure_cell) };
+                let table_w = if mode == Mode::Source { style::table_width(&doc.text, &look, mode, &env, editor_wrap_width, table_layout, min_table_font) } else { table_blocks.iter().filter(|b| b.horizontal_overflow).map(|b| b.column_widths.iter().sum::<f32>() + 12.0 * b.column_widths.len().saturating_sub(1) as f32).fold(0.0, f32::max) };
+                let render_content_w = content_w.max(table_w + line_number_width);
+                let render_page_w = render_content_w + 2.0 * pad_x as f32;
+                let side = ((avail - render_page_w) / 2.0).max(0.0);
+                ui.add_space(24.0 * zoom);
                 ui.horizontal(|ui| {
                     ui.add_space(side);
                     Frame::new()
                         .fill(p.page_bg)
-                        .stroke(Stroke::new(1.0, p.page_border))
-                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0 * zoom, p.page_border))
+                        .corner_radius(CornerRadius::same((10.0 * zoom).round() as u8))
                         .shadow(Shadow {
-                            offset: [0, 4],
-                            blur: 18,
+                            offset: [0, (4.0 * zoom).round() as i8],
+                            blur: (18.0 * zoom).round() as u8,
                             spread: 0,
                             color: Color32::from_black_alpha(if p.dark { 60 } else { 18 }),
                         })
                         .inner_margin(Margin {
-                            left: pad_x,
-                            right: pad_x,
-                            top: 52,
-                            bottom: 72,
+                            left: pad_x.round() as i8,
+                            right: pad_x.round() as i8,
+                            top: (52.0 * zoom).round() as i8,
+                            bottom: (72.0 * zoom).round() as i8,
                         })
                         .show(ui, |ui| {
-                            ui.set_width(content_w);
-                            ui.set_min_height((viewport_h - 48.0 - 124.0).max(200.0));
+                            ui.set_width(render_content_w);
+                            ui.set_min_height(((viewport_h - 48.0 - 124.0) * zoom).max(200.0 * zoom));
                             let back_slot = ui.painter().add(Shape::Noop);
-                            let measure = |job: LayoutJob| ctx.fonts_mut(|f| f.layout_job(job)).size().x;
-                            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-                                let env = Env {
-                                    measure: &measure,
-                                    images: &sizes,
-                                };
-                                let job = style::layout(buf.as_str(), &look, mode, wrap, &env);
+                            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                                let mut job = style::layout(buf.as_str(), &look, mode, editor_wrap_width, table_layout, min_table_font, &env);
+                                if mode != Mode::Source { table::hide_table_text(&mut job, &table_blocks); }
+                                job.wrap.max_width = render_content_w;
                                 ui.ctx().fonts_mut(|f| f.layout_job(job))
                             };
                             let hint = RichText::new("Start writing…").color(p.muted).size(look.size);
-                            let output = TextEdit::multiline(&mut doc.text)
-                                .id(id)
-                                .frame(Frame::NONE)
-                                .hint_text(hint)
-                                .desired_width(content_w)
-                                .desired_rows(24)
-                                .lock_focus(true)
-                                .interactive(mode != Mode::Reading)
-                                .layouter(&mut layouter)
-                                .show(ui);
+                            let editor_width = (render_content_w - line_number_width).max(120.0);
+                            let output = ui
+                                .horizontal(|ui| {
+                                    if line_number_width > 0.0 {
+                                        ui.add_space(line_number_width);
+                                    }
+                                    TextEdit::multiline(&mut doc.text)
+                                        .id(id)
+                                        .frame(Frame::NONE)
+                                        .hint_text(hint)
+                                        .desired_width(editor_width)
+                                        .desired_rows(24)
+                                        .lock_focus(true)
+                                        .interactive(mode != Mode::Reading)
+                                        .layouter(&mut layouter)
+                                        .show(ui)
+                                })
+                                .inner;
 
                             doc.mask = if mode == Mode::Live { style::hidden_mask(&output.galley.job) } else { Vec::new() };
 
                             let lines = markdown::lines(&doc.text);
+                            if line_number_width > 0.0 {
+                                let x = output.galley_pos.x - 8.0;
+                                for (index, line) in lines.iter().enumerate() {
+                                    if mode != Mode::Source && line.kind == markdown::LineKind::Table && markdown::is_table_divider(&doc.text[line.range.clone()]) { continue; }
+                                    let pos = output
+                                        .galley
+                                        .pos_from_cursor(CCursor::new(line.start_char))
+                                        .translate(output.galley_pos.to_vec2());
+                                    ui.painter().text(
+                                        Pos2::new(x, pos.min.y),
+                                        Align2::RIGHT_TOP,
+                                        (index + 1).to_string(),
+                                        FontId::monospace((look.size * 0.72).round()),
+                                        p.muted,
+                                    );
+                                }
+                            }
                             let decos = style::decorations(
                                 &doc.text,
                                 &lines,
                                 &output.galley,
                                 output.galley_pos,
-                                content_w,
+                                render_content_w,
                                 &look,
                                 mode,
                                 &sizes,
+                                false,
                             );
                             let to_shape = |d: &Deco| -> Shape {
                                 match d {
@@ -1767,6 +1927,59 @@ impl EditorApp {
                             for d in &decos.front {
                                 ui.painter().add(to_shape(d));
                             }
+                            let mut pending_table_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+                            for (block_index, block) in table_blocks.iter().enumerate() {
+                                let mut cell_look = look;
+                                cell_look.size = block.font_size;
+                                for (row_index, row) in block.rows.iter().enumerate() {
+                                    let row_pos = output.galley.pos_from_cursor(CCursor::new(row.start_char)).translate(output.galley_pos.to_vec2());
+                                    let mut x = output.galley_pos.x;
+                                    for (cell_index, range) in row.cells.iter().enumerate() {
+                                        let width = block.column_widths.get(cell_index).copied().unwrap_or(block.font_size * 4.0).max(24.0);
+                                        let original = doc.text[range.clone()].to_owned();
+                                        let visible_value = original.trim_start_matches(char::is_whitespace);
+                                        let leading_prefix = &original[..original.len() - visible_value.len()];
+                                        let leading_chars = leading_prefix.chars().count();
+                                        let mut value = visible_value.to_owned();
+                                        let cell_lines = row.geometry.cells.get(cell_index).map(|g| g.lines.len()).unwrap_or(1).max(1);
+                                        let rect = Rect::from_min_size(Pos2::new(x, row_pos.min.y), Vec2::new(width, row.geometry.height));
+                                        let editor_height = (cell_lines as f32 * block.font_size * 1.55).min(row.geometry.height);
+                                        let editor_rect = Rect::from_min_size(
+                                            Pos2::new(x, row_pos.min.y + (row.geometry.height - editor_height) * 0.5),
+                                            Vec2::new(width, editor_height),
+                                        );
+                                        ui.painter().rect_stroke(rect, CornerRadius::same(2), Stroke::new(0.7, p.page_border), egui::StrokeKind::Inside);
+                                        #[allow(deprecated)]
+                                        let cell_id = Id::new(("table-cell", doc.id, block_index, row_index, cell_index));
+                                        let mut cell_layouter = |cell_ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                                            let job = style::layout_table_cell(buf.as_str(), &cell_look, mode, width, row_index == 0);
+                                            cell_ui.ctx().fonts_mut(|f| f.layout_job(job))
+                                        };
+                                        let previous_clip = ui.clip_rect();
+                                        ui.set_clip_rect(previous_clip.intersect(rect));
+                                        let response = ui.put(editor_rect, TextEdit::multiline(&mut value).id(cell_id).frame(Frame::NONE).margin(Margin::ZERO).desired_width(width).desired_rows(cell_lines).font(FontId::new(block.font_size, fonts::family(look.face, false, false))).interactive(mode != Mode::Reading).return_key(None).layouter(&mut cell_layouter));
+                                        ui.set_clip_rect(previous_clip);
+                                        if row.geometry.cells.get(cell_index).is_some_and(|cell| cell.clipped) && !response.has_focus() {
+                                            ui.painter().text(rect.right_bottom() - Vec2::new(5.0, 3.0), Align2::RIGHT_BOTTOM, "…", FontId::proportional(block.font_size), p.muted);
+                                        }
+                                        let mask_job = style::layout_table_cell(&value, &cell_look, mode, width, row_index == 0);
+                                        let cell_mask = style::hidden_mask(&mask_job);
+                                        let global_char = edit::char_at(&doc.text, range.start);
+                                        for (offset, hidden) in cell_mask.into_iter().enumerate() {
+                                            if let Some(slot) = doc.mask.get_mut(global_char + leading_chars + offset) { *slot = hidden; }
+                                        }
+                                        if response.has_focus() {
+                                            if let Some(state) = TextEdit::load_state(&ctx, cell_id) {
+                                                if let Some(selection) = state.cursor.char_range() {
+                                                    doc.select(&ctx, (global_char + leading_chars + selection.secondary.index.0, global_char + leading_chars + selection.primary.index.0));
+                                                }
+                                            }
+                                        }
+                                        if value != visible_value { pending_table_edits.push((range.clone(), format!("{leading_prefix}{value}"))); }
+                                        x += width + 12.0;
+                                    }
+                                }
+                            }
 
                             // Tick a to-do box when it is clicked.
                             let (click, command) =
@@ -1784,6 +1997,10 @@ impl EditorApp {
                                 }
                             }
 
+                            if !pending_table_edits.is_empty() {
+                                table::apply_cell_edits(&mut doc.text, pending_table_edits);
+                                doc.mask.clear();
+                            }
                             if let Some(ci) = doc.scroll_to.take() {
                                 let r = output
                                     .galley
@@ -1800,7 +2017,7 @@ impl EditorApp {
                             }
                         });
                 });
-                ui.add_space(24.0);
+                ui.add_space(24.0 * zoom);
             });
 
         if mode == Mode::Live && ctx.memory(|m| m.has_focus(id)) {
@@ -2155,6 +2372,18 @@ impl eframe::App for EditorApp {
             for p in crate::macopen::take() {
                 self.do_open(&ctx, Some(p));
             }
+            if self.link.is_none() {
+                let requests: Vec<_> = self.instance.as_ref().map(|instance| instance.take_requests().collect()).unwrap_or_default();
+                for request in requests {
+                    match request {
+                        crate::instance::Request::Activate => ctx.send_viewport_cmd(ViewportCommand::Focus),
+                        crate::instance::Request::Open(path) => {
+                            ctx.send_viewport_cmd(ViewportCommand::Focus);
+                            self.do_open(&ctx, Some(path));
+                        }
+                    }
+                }
+            }
         }
 
         // Menu choices wait while a dialog is open, like the shortcuts.
@@ -2224,11 +2453,18 @@ impl eframe::App for EditorApp {
         let doc = self.doc_mut();
         doc.history.observe(&doc.text, sel, time);
 
+        self.persist_settings();
+
         #[cfg(target_os = "macos")]
         self.mac_menu.sync(&crate::macmenu::State {
             mode: self.mode,
             outline: self.show_outline,
             dark: self.dark,
+            line_numbers: self.show_line_numbers,
+            max_table_lines_enabled: self.max_table_lines_enabled,
+            max_table_lines: self.max_table_lines.clamp(1, 12) as u8,
+            min_table_font_enabled: self.min_table_font_enabled,
+            min_table_font: self.min_table_font.round().clamp(6.0, 14.0) as u8,
             face: self.face,
             recent: &self.recent,
             can_undo: self.doc().history.can_undo(),
