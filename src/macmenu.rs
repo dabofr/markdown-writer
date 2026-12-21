@@ -7,7 +7,7 @@
 
 use crate::edit::Block;
 use crate::fonts::Face;
-use crate::style::Mode;
+use crate::style::{Mode, TableLayout};
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use std::collections::HashMap;
@@ -51,6 +51,8 @@ pub enum Command {
     View(Mode),
     Outline,
     Dark,
+    TableLayout(TableLayout),
+    TableMinFont(u8),
     Font(Face),
     Bigger,
     Smaller,
@@ -63,6 +65,8 @@ pub struct State<'a> {
     pub mode: Mode,
     pub outline: bool,
     pub dark: bool,
+    pub table_layout: TableLayout,
+    pub min_table_font: u8,
     pub face: Face,
     pub recent: &'a [PathBuf],
     pub can_undo: bool,
@@ -105,6 +109,8 @@ pub struct MacMenu {
     fonts: Vec<(Face, CheckMenuItem)>,
     outline: CheckMenuItem,
     dark: CheckMenuItem,
+    table_layouts: Vec<(TableLayout, CheckMenuItem)>,
+    table_min_fonts: Vec<(u8, CheckMenuItem)>,
     undo: MenuItem,
     redo: MenuItem,
     recent_menu: Submenu,
@@ -238,10 +244,22 @@ impl MacMenu {
         ];
         let outline = it.check("Show Outline", None, Command::Outline);
         let dark = it.check("Dark Theme", None, Command::Dark);
+        let tables = Submenu::new("Table Layout", true);
+        let table_layouts = vec![
+            (TableLayout::Fit, it.check("Adapt to Page", None, Command::TableLayout(TableLayout::Fit))),
+            (TableLayout::Overflow, it.check("No Wrapping / Horizontal Scroll", None, Command::TableLayout(TableLayout::Overflow))),
+            (TableLayout::MinFont, it.check("Shrink to Minimum, Then Scroll", None, Command::TableLayout(TableLayout::MinFont))),
+        ];
+        let table_min_fonts = [6u8, 8, 10, 12, 14].into_iter().map(|n| {
+            (n, it.check(&format!("Minimum Font: {n} pt"), None, Command::TableMinFont(n)))
+        }).collect::<Vec<_>>();
+        for (_, item) in &table_layouts { tables.append(item).ok(); }
+        tables.append(&sep()).ok();
+        for (_, item) in &table_min_fonts { tables.append(item).ok(); }
         for (_, v) in &views {
             view.append(v).ok();
         }
-        view.append_items(&[&sep(), &outline, &dark, &sep()]).ok();
+        view.append_items(&[&sep(), &outline, &dark, &tables, &sep()]).ok();
         for (_, f) in &fonts {
             view.append(f).ok();
         }
@@ -287,6 +305,8 @@ impl MacMenu {
             fonts,
             outline,
             dark,
+            table_layouts,
+            table_min_fonts,
             undo,
             redo,
             recent_menu,
@@ -315,6 +335,8 @@ impl MacMenu {
         }
         tick(&self.outline, s.outline);
         tick(&self.dark, s.dark);
+        for (layout, item) in &self.table_layouts { tick(item, *layout == s.table_layout); }
+        for (size, item) in &self.table_min_fonts { tick(item, *size == s.min_table_font); }
         // A greyed-out item leaves its key to the window, so undo still works
         // in the find box when the document has nothing to undo.
         if self.undo.is_enabled() != s.can_undo {

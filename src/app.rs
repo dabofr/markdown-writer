@@ -5,7 +5,8 @@ use crate::fonts::{self, Available, Face};
 use crate::markdown::{self, LineKind};
 use crate::pdf;
 use crate::recent;
-use crate::style::{self, Deco, Env, Look, Mode, Palette};
+use crate::settings::{self, Settings};
+use crate::style::{self, Deco, Env, Look, Mode, Palette, TableLayout};
 use eframe::egui::{
     self, text::CCursor, text::CCursorRange, text::LayoutJob, Align, Align2, Color32, ColorImage, CornerRadius, FontId,
     Frame, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke,
@@ -216,6 +217,9 @@ pub struct EditorApp {
     tab_scroll: bool,
     mode: Mode,
     dark: bool,
+    table_layout: TableLayout,
+    min_table_font: f32,
+    saved_settings: Settings,
     face: Face,
     size: f32,
     show_outline: bool,
@@ -248,6 +252,8 @@ impl EditorApp {
         #[cfg(target_os = "macos")]
         crate::macopen::set_waker(&cc.egui_ctx);
         let quiet = screenshot.is_some() || start.export_pdf.is_some();
+        let saved_settings = settings::load();
+        let dark = start.dark || saved_settings.dark;
         let mut app = Self {
             docs: vec![Doc::new(0, SAMPLE.to_string(), None)],
             active: 0,
@@ -258,7 +264,10 @@ impl EditorApp {
                 Some("reading") => Mode::Reading,
                 _ => Mode::Live,
             },
-            dark: start.dark,
+            dark,
+            table_layout: saved_settings.table_layout,
+            min_table_font: saved_settings.min_table_font as f32,
+            saved_settings,
             face: Face::Sans,
             size: 17.0,
             show_outline: true,
@@ -327,6 +336,8 @@ impl EditorApp {
             size: self.size,
             fonts: self.fonts,
             unit: 1.0,
+            table_layout: self.table_layout,
+            min_table_font: self.min_table_font,
         }
     }
 
@@ -511,6 +522,8 @@ impl EditorApp {
             size: 11.0 * scale,
             fonts: self.fonts,
             unit: scale * 0.75,
+            table_layout: TableLayout::Fit,
+            min_table_font: 8.0,
         };
         let wrap = pdf::content_width() * scale;
         let sizes = doc.picture_sizes();
@@ -1178,6 +1191,18 @@ impl EditorApp {
         }
     }
 
+    fn persist_settings(&mut self) {
+        let current = Settings {
+            dark: self.dark,
+            table_layout: self.table_layout,
+            min_table_font: self.min_table_font.round().clamp(6.0, 14.0) as u8,
+        };
+        if current != self.saved_settings {
+            settings::save(&current);
+            self.saved_settings = current;
+        }
+    }
+
     fn apply_visuals(&mut self, ctx: &egui::Context) {
         if self.applied_dark == Some(self.dark) {
             return;
@@ -1280,6 +1305,8 @@ impl EditorApp {
             C::View(m) => self.mode = m,
             C::Outline => self.show_outline = !self.show_outline,
             C::Dark => self.dark = !self.dark,
+            C::TableLayout(layout) => self.table_layout = layout,
+            C::TableMinFont(size) => self.min_table_font = size as f32,
             C::Font(f) => self.face = f,
             C::Bigger => self.size = (self.size + 1.0).min(26.0),
             C::Smaller => self.size = (self.size - 1.0).max(12.0),
@@ -1443,6 +1470,14 @@ impl EditorApp {
                 ui.separator();
                 ui.checkbox(&mut self.show_outline, "Show outline");
                 ui.checkbox(&mut self.dark, "Dark theme");
+                ui.menu_button("Table layout", |ui| {
+                    ui.radio_value(&mut self.table_layout, TableLayout::Fit, "Adapt to page");
+                    ui.radio_value(&mut self.table_layout, TableLayout::Overflow, "No wrapping (horizontal scroll)");
+                    ui.radio_value(&mut self.table_layout, TableLayout::MinFont, "Shrink to minimum, then scroll");
+                    ui.separator();
+                    ui.label("Minimum table font");
+                    ui.add(egui::Slider::new(&mut self.min_table_font, 6.0..=14.0).step_by(1.0).suffix(" pt"));
+                });
                 ui.separator();
                 ui.radio_value(&mut self.face, Face::Serif, "Serif font");
                 ui.radio_value(&mut self.face, Face::Sans, "Sans-serif font");
@@ -1641,21 +1676,26 @@ impl EditorApp {
         let id = doc.editor_id();
         doc.ensure_pictures(&ctx);
         let sizes = doc.picture_sizes();
+        let measure = |job: LayoutJob| ctx.fonts_mut(|f| f.layout_job(job)).size().x;
+        let env = Env { measure: &measure, images: &sizes };
         let prev_cursor = doc.selection(&ctx).1;
         let text_before = doc.text.len();
 
         let viewport_h = ui.available_height();
         // Each tab keeps its own scroll position.
-        let mut area = egui::ScrollArea::vertical().id_salt(("page-scroll", doc.id)).auto_shrink([false, false]);
+        let mut area = egui::ScrollArea::both().id_salt(("page-scroll", doc.id)).auto_shrink([false, false]);
         if std::mem::take(&mut doc.scroll_top) {
             area = area.vertical_scroll_offset(0.0);
         }
         area.show(ui, |ui| {
                 let avail = ui.available_width();
                 let page_w = (avail - 64.0).clamp(320.0, 860.0);
-                let side = ((avail - page_w) / 2.0).max(0.0);
                 let pad_x: i8 = if page_w > 600.0 { 64 } else { 28 };
                 let content_w = page_w - 2.0 * pad_x as f32;
+                let table_w = style::table_width(&doc.text, &look, mode, content_w, &env);
+                let render_content_w = content_w.max(table_w);
+                let render_page_w = render_content_w + 2.0 * pad_x as f32;
+                let side = ((avail - render_page_w) / 2.0).max(0.0);
                 ui.add_space(24.0);
                 ui.horizontal(|ui| {
                     ui.add_space(side);
@@ -1676,16 +1716,11 @@ impl EditorApp {
                             bottom: 72,
                         })
                         .show(ui, |ui| {
-                            ui.set_width(content_w);
+                            ui.set_width(render_content_w);
                             ui.set_min_height((viewport_h - 48.0 - 124.0).max(200.0));
                             let back_slot = ui.painter().add(Shape::Noop);
-                            let measure = |job: LayoutJob| ctx.fonts_mut(|f| f.layout_job(job)).size().x;
-                            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-                                let env = Env {
-                                    measure: &measure,
-                                    images: &sizes,
-                                };
-                                let job = style::layout(buf.as_str(), &look, mode, wrap, &env);
+                            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                                let job = style::layout(buf.as_str(), &look, mode, content_w, &env);
                                 ui.ctx().fonts_mut(|f| f.layout_job(job))
                             };
                             let hint = RichText::new("Start writing…").color(p.muted).size(look.size);
@@ -1693,7 +1728,7 @@ impl EditorApp {
                                 .id(id)
                                 .frame(Frame::NONE)
                                 .hint_text(hint)
-                                .desired_width(content_w)
+                                .desired_width(render_content_w)
                                 .desired_rows(24)
                                 .lock_focus(true)
                                 .interactive(mode != Mode::Reading)
@@ -1708,7 +1743,7 @@ impl EditorApp {
                                 &lines,
                                 &output.galley,
                                 output.galley_pos,
-                                content_w,
+                                render_content_w,
                                 &look,
                                 mode,
                                 &sizes,
@@ -2224,11 +2259,15 @@ impl eframe::App for EditorApp {
         let doc = self.doc_mut();
         doc.history.observe(&doc.text, sel, time);
 
+        self.persist_settings();
+
         #[cfg(target_os = "macos")]
         self.mac_menu.sync(&crate::macmenu::State {
             mode: self.mode,
             outline: self.show_outline,
             dark: self.dark,
+            table_layout: self.table_layout,
+            min_table_font: self.min_table_font.round() as u8,
             face: self.face,
             recent: &self.recent,
             can_undo: self.doc().history.can_undo(),

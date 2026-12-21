@@ -8,6 +8,9 @@ use eframe::egui::{self, text::LayoutJob, Color32, FontFamily, FontId, Pos2, Rec
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TableLayout { Fit, Overflow, MinFont }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     /// What you see is what you get: formatting only, no Markdown symbols.
     Live,
@@ -85,6 +88,8 @@ pub struct Look {
     pub fonts: Available,
     /// Size of one drawing unit (1 on screen; larger when laying out for PDF).
     pub unit: f32,
+    pub table_layout: TableLayout,
+    pub min_table_font: f32,
 }
 
 impl Look {
@@ -152,13 +157,13 @@ fn hidden(line_height: Option<f32>) -> TextFormat {
     }
 }
 
-fn cell_job(cell: &str, look: &Look, header: bool, row_h: f32) -> LayoutJob {
+fn cell_job(cell: &str, look: &Look, header: bool, font_size: f32, row_h: f32, no_wrap: bool) -> LayoutJob {
     let mut j = LayoutJob::default();
-    append_inline(&mut j, cell, look, look.size, header, false, look.palette.text, false, row_h, false);
+    append_inline(&mut j, cell, look, font_size, header, false, look.palette.text, false, row_h, false, no_wrap);
     j
 }
 
-fn table_widths(text: &str, lines: &[LineInfo], start: usize, look: &Look, env: &Env, row_h: f32) -> Vec<f32> {
+fn table_widths(text: &str, lines: &[LineInfo], start: usize, look: &Look, env: &Env, font_size: f32, row_h: f32, no_wrap: bool) -> Vec<f32> {
     let mut w: Vec<f32> = Vec::new();
     let mut i = start;
     while i < lines.len() && lines[i].kind == LineKind::Table {
@@ -168,7 +173,7 @@ fn table_widths(text: &str, lines: &[LineInfo], start: usize, look: &Look, env: 
             let pipes = markdown::pipe_positions(raw);
             for k in 0..pipes.len().saturating_sub(1) {
                 let cell = &raw[pipes[k] + 1..pipes[k + 1]];
-                let cw = (env.measure)(cell_job(cell, look, header, row_h));
+                let cw = (env.measure)(cell_job(cell, look, header, font_size, row_h, no_wrap));
                 if w.len() <= k {
                     w.push(0.0);
                 }
@@ -186,6 +191,35 @@ fn is_header_row(text: &str, lines: &[LineInfo], idx: usize) -> bool {
         .is_some_and(|n| n.kind == LineKind::Table && markdown::is_table_divider(&text[n.range.clone()]))
 }
 
+
+/// Maximum natural width of a table, used to let the page scroll horizontally.
+pub fn table_width(text: &str, look: &Look, _mode: Mode, wrap_width: f32, env: &Env) -> f32 {
+    if look.table_layout == TableLayout::Fit { return 0.0; }
+    let lines = markdown::lines(text);
+    let mut widest: f32 = 0.0;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind != LineKind::Table { i += 1; continue; }
+        let start = i;
+        while i < lines.len() && lines[i].kind == LineKind::Table { i += 1; }
+        let mut font_size = look.size;
+        let row_h = (font_size * 2.1).round();
+        if look.table_layout == TableLayout::MinFont {
+            let natural = table_widths(text, &lines, start, look, env, font_size, row_h, false);
+            let pad = font_size * 0.6;
+            let total = natural.iter().sum::<f32>() + pad * natural.len() as f32;
+            if total > wrap_width && total > 0.0 {
+                font_size = (font_size * wrap_width / total).max(look.min_table_font).min(font_size);
+            }
+        }
+        let row_h = (font_size * 2.1).round();
+        let widths = table_widths(text, &lines, start, look, env, font_size, row_h, true);
+        let width = widths.iter().sum::<f32>() + font_size * 0.6 * widths.len() as f32;
+        widest = widest.max(width);
+    }
+    widest
+}
+
 /// Build the styled text for the editor.
 pub fn layout(text: &str, look: &Look, mode: Mode, wrap_width: f32, env: &Env) -> LayoutJob {
     let p = &look.palette;
@@ -197,6 +231,8 @@ pub fn layout(text: &str, look: &Look, mode: Mode, wrap_width: f32, env: &Env) -
     let lh = (body * 1.55).round();
     let row_h = (body * 2.1).round();
     let mut table_cols: Vec<f32> = Vec::new();
+    let mut table_font = body;
+    let no_wrap_tables = look.table_layout != TableLayout::Fit;
 
     for (idx, l) in lines.iter().enumerate() {
         let raw = &text[l.range.clone()];
@@ -225,13 +261,14 @@ pub fn layout(text: &str, look: &Look, mode: Mode, wrap_width: f32, env: &Env) -
         if source {
             match l.kind {
                 LineKind::Code | LineKind::Fence | LineKind::Table => {
-                    job.append(raw, 0.0, fmt(look.mono(body * 0.9), if l.kind == LineKind::Code { p.text } else { p.muted }, lh));
+                    let rendered = if l.kind == LineKind::Table && no_wrap_tables { raw.replace(' ', "\\u{00a0}") } else { raw.to_string() };
+                    job.append(&rendered, 0.0, fmt(look.mono(body * 0.9), if l.kind == LineKind::Code { p.text } else { p.muted }, lh));
                 }
                 _ => {
                     if cs > 0 {
                         job.append(&raw[..cs], 0.0, fmt(look.mono(body * 0.9), p.marker, lh));
                     }
-                    append_inline(&mut job, &raw[cs..], look, body, false, false, base_color, false, lh, true);
+                    append_inline(&mut job, &raw[cs..], look, body, false, false, base_color, false, lh, true, false);
                 }
             }
             if idx + 1 < lines.len() {
@@ -256,7 +293,17 @@ pub fn layout(text: &str, look: &Look, mode: Mode, wrap_width: f32, env: &Env) -
             }
             LineKind::Table => {
                 if idx == 0 || lines[idx - 1].kind != LineKind::Table {
-                    table_cols = table_widths(text, &lines, idx, look, env, row_h);
+                    table_font = body;
+                    if look.table_layout == TableLayout::MinFont {
+                        let natural = table_widths(text, &lines, idx, look, env, body, row_h, false);
+                        let pad = table_font * 0.6;
+                        let total = natural.iter().sum::<f32>() + pad * natural.len() as f32;
+                        if total > wrap_width && total > 0.0 {
+                            table_font = (body * wrap_width / total).max(look.min_table_font).min(body);
+                        }
+                    }
+                    let table_row_h = (table_font * 2.1).round();
+                    table_cols = table_widths(text, &lines, idx, look, env, table_font, table_row_h, no_wrap_tables);
                 }
                 if markdown::is_table_divider(raw) {
                     job.append(raw, 0.0, hidden(Some(1.0)));
@@ -267,11 +314,12 @@ pub fn layout(text: &str, look: &Look, mode: Mode, wrap_width: f32, env: &Env) -
                 } else {
                     let header = is_header_row(text, &lines, idx);
                     let pipes = markdown::pipe_positions(raw);
-                    let (bf, _) = look.font(body, false, false);
-                    let pipe_fmt = fmt(bf.clone(), Color32::TRANSPARENT, row_h);
+                    let table_row_h = (table_font * 2.1).round();
+                    let (bf, _) = look.font(table_font, false, false);
+                    let pipe_fmt = fmt(bf.clone(), Color32::TRANSPARENT, table_row_h);
                     let first = pipes.first().copied().unwrap_or(raw.len());
                     if first > 0 {
-                        append_inline(&mut job, &raw[..first], look, body, header, false, p.text, false, row_h, false);
+                        append_inline(&mut job, &raw[..first], look, table_font, header, false, p.text, false, table_row_h, false, no_wrap_tables);
                     }
                     let pad = body * 0.6;
                     for (k, &pp) in pipes.iter().enumerate() {
@@ -279,17 +327,17 @@ pub fn layout(text: &str, look: &Look, mode: Mode, wrap_width: f32, env: &Env) -
                             0.0
                         } else {
                             let cell = &raw[pipes[k - 1] + 1..pp];
-                            let cw = (env.measure)(cell_job(cell, look, header, row_h));
+                            let cw = (env.measure)(cell_job(cell, look, header, table_font, table_row_h, no_wrap_tables));
                             table_cols.get(k - 1).map(|w| (w - cw).max(0.0)).unwrap_or(0.0) + pad
                         };
                         job.append("|", lead, pipe_fmt.clone());
                         let end = pipes.get(k + 1).copied().unwrap_or(raw.len());
                         let cell = &raw[pp + 1..end];
                         if !cell.is_empty() {
-                            append_inline(&mut job, cell, look, body, header, false, if header { p.heading } else { p.text }, false, row_h, false);
+                            append_inline(&mut job, cell, look, table_font, header, false, if header { p.heading } else { p.text }, false, table_row_h, false, no_wrap_tables);
                         }
                     }
-                    newline_fmt = fmt(bf, p.text, row_h);
+                    newline_fmt = fmt(bf, p.text, table_row_h);
                 }
             }
             LineKind::Rule => {
@@ -348,6 +396,7 @@ pub fn layout(text: &str, look: &Look, mode: Mode, wrap_width: f32, env: &Env) -
                     matches!(l.kind, LineKind::Task(true)),
                     line_h,
                     false,
+                    false,
                 );
             }
         }
@@ -371,13 +420,21 @@ fn append_inline(
     strike_all: bool,
     lh: f32,
     source: bool,
+    no_wrap: bool,
 ) {
     if s.is_empty() {
         return;
     }
     let p = &look.palette;
     for seg in markdown::parse_inline(s) {
-        let piece = &s[seg.range.clone()];
+        let raw_piece = &s[seg.range.clone()];
+        let owned_piece;
+        let piece = if no_wrap && raw_piece.contains(' ') {
+            owned_piece = raw_piece.replace(' ', "\\u{00a0}");
+            owned_piece.as_str()
+        } else {
+            raw_piece
+        };
         let mut tf = if source {
             let mut f = fmt(look.mono(look.size * 0.9), color, lh);
             if seg.kind == SegKind::Marker {

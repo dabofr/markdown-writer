@@ -12,6 +12,7 @@ mod macopen;
 mod markdown;
 mod pdf;
 mod recent;
+mod settings;
 mod style;
 
 use std::path::PathBuf;
