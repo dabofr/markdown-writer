@@ -250,7 +250,7 @@ impl MacMenu {
             (TableLayout::Overflow, it.check("No Wrapping / Horizontal Scroll", None, Command::TableLayout(TableLayout::Overflow))),
             (TableLayout::MinFont, it.check("Shrink to Minimum, Then Scroll", None, Command::TableLayout(TableLayout::MinFont))),
         ];
-        let table_min_fonts = [6u8, 8, 10, 12, 14].into_iter().map(|n| {
+        let table_min_fonts = [6u8, 7, 8, 9, 10, 11, 12, 13, 14].into_iter().map(|n| {
             (n, it.check(&format!("Minimum Font: {n} pt"), None, Command::TableMinFont(n)))
         }).collect::<Vec<_>>();
         for (_, item) in &table_layouts { tables.append(item).ok(); }
