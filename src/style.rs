@@ -193,10 +193,22 @@ fn is_header_row(text: &str, lines: &[LineInfo], idx: usize) -> bool {
 
 
 /// Maximum natural width of a table, used to let the page scroll horizontally.
-pub fn table_width(text: &str, look: &Look, _mode: Mode, wrap_width: f32, env: &Env) -> f32 {
+pub fn table_width(text: &str, look: &Look, mode: Mode, wrap_width: f32, env: &Env) -> f32 {
     if look.table_layout == TableLayout::Fit { return 0.0; }
     let lines = markdown::lines(text);
     let mut widest: f32 = 0.0;
+    if mode == Mode::Source {
+        for line in &lines {
+            if line.kind == LineKind::Table {
+                let raw = &text[line.range.clone()];
+                let rendered = raw.replace(' ', "\u{00a0}");
+                let mut job = LayoutJob::default();
+                job.append(&rendered, 0.0, fmt(look.mono(look.size * 0.9), look.palette.muted, (look.size * 1.55).round()));
+                widest = widest.max((env.measure)(job));
+            }
+        }
+        return widest;
+    }
     let mut i = 0;
     while i < lines.len() {
         if lines[i].kind != LineKind::Table { i += 1; continue; }
