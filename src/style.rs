@@ -261,7 +261,7 @@ pub fn layout(text: &str, look: &Look, mode: Mode, wrap_width: f32, env: &Env) -
         if source {
             match l.kind {
                 LineKind::Code | LineKind::Fence | LineKind::Table => {
-                    let rendered = if l.kind == LineKind::Table && no_wrap_tables { raw.replace(' ', "\\u{00a0}") } else { raw.to_string() };
+                    let rendered = if l.kind == LineKind::Table && no_wrap_tables { raw.replace(' ', "\u{00a0}") } else { raw.to_string() };
                     job.append(&rendered, 0.0, fmt(look.mono(body * 0.9), if l.kind == LineKind::Code { p.text } else { p.muted }, lh));
                 }
                 _ => {
@@ -321,7 +321,7 @@ pub fn layout(text: &str, look: &Look, mode: Mode, wrap_width: f32, env: &Env) -
                     if first > 0 {
                         append_inline(&mut job, &raw[..first], look, table_font, header, false, p.text, false, table_row_h, false, no_wrap_tables);
                     }
-                    let pad = body * 0.6;
+                    let pad = table_font * 0.6;
                     for (k, &pp) in pipes.iter().enumerate() {
                         let lead = if k == 0 {
                             0.0
@@ -430,7 +430,7 @@ fn append_inline(
         let raw_piece = &s[seg.range.clone()];
         let owned_piece;
         let piece = if no_wrap && raw_piece.contains(' ') {
-            owned_piece = raw_piece.replace(' ', "\\u{00a0}");
+            owned_piece = raw_piece.replace(' ', "\u{00a0}");
             owned_piece.as_str()
         } else {
             raw_piece
