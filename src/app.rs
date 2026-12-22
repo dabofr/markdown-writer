@@ -144,6 +144,7 @@ struct Doc {
 struct TableLayoutCache {
     source_hash: u64,
     available_width: u32,
+    zoom: u32,
     base_font: u32,
     line_height: u32,
     face: Face,
@@ -204,6 +205,7 @@ impl Doc {
     fn table_blocks(
         &mut self,
         available_width: f32,
+        zoom: f32,
         base_font: f32,
         line_height: f32,
         face: Face,
@@ -214,11 +216,13 @@ impl Doc {
         self.text.hash(&mut hasher);
         let source_hash = hasher.finish();
         let width_bits = available_width.to_bits();
+        let zoom_bits = zoom.to_bits();
         let font_bits = base_font.to_bits();
         let line_height_bits = line_height.to_bits();
         if let Some(cache) = &self.table_cache {
             if cache.source_hash == source_hash
                 && cache.available_width == width_bits
+                && cache.zoom == zoom_bits
                 && cache.base_font == font_bits
                 && cache.line_height == line_height_bits
                 && cache.face == face
@@ -238,6 +242,7 @@ impl Doc {
         self.table_cache = Some(TableLayoutCache {
             source_hash,
             available_width: width_bits,
+            zoom: zoom_bits,
             base_font: font_bits,
             line_height: line_height_bits,
             face,
@@ -1857,6 +1862,7 @@ impl EditorApp {
                 } else {
                     doc.table_blocks(
                         editor_wrap_width,
+                        zoom,
                         look.size,
                         (look.size * 1.55).round(),
                         look.face,
@@ -2601,17 +2607,22 @@ mod table_cache_tests {
             value.chars().count() as f32 * 7.0
         };
         let options = table::TableOptions::default();
-        let first = doc.table_blocks(300.0, 12.0, 18.0, Face::Sans, options, &measure);
+        let first = doc.table_blocks(300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
         assert_eq!(first.len(), 1);
         let measured = calls.get();
         assert!(measured > 0);
 
-        let second = doc.table_blocks(300.0, 12.0, 18.0, Face::Sans, options, &measure);
+        let second = doc.table_blocks(300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(calls.get(), measured);
 
-        let resized = doc.table_blocks(301.0, 12.0, 18.0, Face::Sans, options, &measure);
+        let resized = doc.table_blocks(301.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
         assert!(!Arc::ptr_eq(&first, &resized));
         assert!(calls.get() > measured);
+
+        let after_resize = calls.get();
+        let zoomed = doc.table_blocks(301.0, 1.1, 13.2, 19.8, Face::Sans, options, &measure);
+        assert!(!Arc::ptr_eq(&resized, &zoomed));
+        assert!(calls.get() > after_resize);
     }
 }
