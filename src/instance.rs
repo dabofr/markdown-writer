@@ -12,6 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PATHS_PER_REQUEST: usize = 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
@@ -47,23 +48,24 @@ impl Instance {
             Err(std::fs::TryLockError::Error(error)) => Err(error),
             Err(std::fs::TryLockError::WouldBlock) => match forward(paths) {
                 Ok(()) => Ok(Start::Forwarded),
-                Err(forward_error) => {
-                    match lock.try_lock() {
-                        Ok(()) => Self::primary(lock),
-                        Err(std::fs::TryLockError::Error(error)) => Err(error),
-                        Err(std::fs::TryLockError::WouldBlock) => Err(forward_error),
-                    }
-                }
+                Err(forward_error) => match lock.try_lock() {
+                    Ok(()) => Self::primary(lock),
+                    Err(std::fs::TryLockError::Error(error)) => Err(error),
+                    Err(std::fs::TryLockError::WouldBlock) => Err(forward_error),
+                },
             },
         }
     }
 
-    fn primary(mut lock: File) -> io::Result<Start> {
+    fn primary(lock: File) -> io::Result<Start> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
-        lock.set_len(0)?;
-        lock.write_all(port.to_string().as_bytes())?;
-        lock.sync_all()?;
+        let port_path = port_path()
+            .ok_or_else(|| io::Error::other("could not find an application config directory"))?;
+        // Keep discovery metadata outside the exclusively locked file. On
+        // Windows, reading a byte range protected by try_lock fails with
+        // ERROR_LOCK_VIOLATION, even for another process that only wants the port.
+        std::fs::write(port_path, port.to_string())?;
 
         let (tx, requests) = mpsc::channel();
         let wake = Arc::new(Mutex::new(None));
@@ -88,6 +90,10 @@ impl Instance {
     }
 }
 
+fn port_path() -> Option<PathBuf> {
+    lock_path().map(|path| path.with_extension("port"))
+}
+
 fn lock_path() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MDW_CONFIG_DIR") {
         return Some(PathBuf::from(dir).join("instance.lock"));
@@ -107,7 +113,7 @@ fn lock_path() -> Option<PathBuf> {
 }
 
 fn forward(paths: &[PathBuf]) -> io::Result<()> {
-    let path = lock_path()
+    let path = port_path()
         .ok_or_else(|| io::Error::other("could not find an application config directory"))?;
     for _ in 0..40 {
         let port = std::fs::read_to_string(&path)
@@ -145,27 +151,33 @@ fn serve(
 
 fn send_request(stream: &mut TcpStream, paths: &[PathBuf]) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    if paths.is_empty() {
-        stream.write_all(&0u32.to_be_bytes())?;
-    } else {
-        for path in paths {
-            let absolute = if path.is_absolute() {
-                path.clone()
-            } else {
-                std::env::current_dir()?.join(path)
-            };
-            let absolute = std::fs::canonicalize(&absolute).unwrap_or(absolute);
-            let bytes = absolute.to_string_lossy();
-            let bytes = bytes.as_bytes();
-            if bytes.len() > MAX_PATH_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "file path is too long to forward",
-                ));
-            }
-            stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
-            stream.write_all(bytes)?;
+    if paths.len() > MAX_PATHS_PER_REQUEST {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many files in one open request",
+        ));
+    }
+
+    // Frame the whole request explicitly. Do not rely on TCP EOF to tell the
+    // receiver that the final path has arrived.
+    stream.write_all(&(paths.len() as u32).to_be_bytes())?;
+    for path in paths {
+        let absolute = if path.is_absolute() {
+            path.clone()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let absolute = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+        let bytes = absolute.to_string_lossy();
+        let bytes = bytes.as_bytes();
+        if bytes.len() > MAX_PATH_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file path is too long to forward",
+            ));
         }
+        stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        stream.write_all(bytes)?;
     }
     stream.flush()
 }
@@ -176,41 +188,73 @@ fn receive(
     wake: &Mutex<Option<eframe::egui::Context>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    loop {
-        let mut size = [0; 4];
-        if let Err(error) = stream.read_exact(&mut size) {
-            if error.kind() != io::ErrorKind::UnexpectedEof
-                && error.kind() != io::ErrorKind::TimedOut
-            {
-                eprintln!("Could not receive an open request: {error}");
-            }
-            break;
+    let mut count = [0; 4];
+    if let Err(error) = stream.read_exact(&mut count) {
+        if error.kind() != io::ErrorKind::UnexpectedEof && error.kind() != io::ErrorKind::TimedOut {
+            eprintln!("Could not receive an open request: {error}");
         }
-        let size = u32::from_be_bytes(size) as usize;
-        let request = if size == 0 {
-            Request::Activate
-        } else if size <= MAX_PATH_BYTES {
-            let mut bytes = vec![0; size];
-            if stream.read_exact(&mut bytes).is_err() {
-                break;
-            }
-            Request::Open(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()))
-        } else {
-            eprintln!("Ignored an open request with an oversized file path");
-            break;
-        };
-        if requests.send(request).is_err() {
+        return;
+    }
+
+    let count = u32::from_be_bytes(count) as usize;
+    if count == 0 {
+        enqueue(Request::Activate, requests, wake);
+        return;
+    }
+    if count > MAX_PATHS_PER_REQUEST {
+        eprintln!("Ignored an open request with too many paths");
+        return;
+    }
+
+    for _ in 0..count {
+        let mut size = [0; 4];
+        if stream.read_exact(&mut size).is_err() {
+            eprintln!("Incomplete file-open request");
             return;
         }
-        if let Some(ctx) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            ctx.request_repaint();
+        let size = u32::from_be_bytes(size) as usize;
+        if size == 0 || size > MAX_PATH_BYTES {
+            eprintln!("Ignored an open request with an invalid file path length");
+            return;
         }
+        let mut bytes = vec![0; size];
+        if stream.read_exact(&mut bytes).is_err() {
+            eprintln!("Incomplete file path in open request");
+            return;
+        }
+        enqueue(
+            Request::Open(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())),
+            requests,
+            wake,
+        );
+    }
+}
+
+fn enqueue(
+    request: Request,
+    requests: &mpsc::Sender<Request>,
+    wake: &Mutex<Option<eframe::egui::Context>>,
+) {
+    if requests.send(request).is_err() {
+        return;
+    }
+    if let Some(ctx) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        ctx.request_repaint();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_metadata_uses_a_separate_file_from_the_instance_lock() {
+        let lock = PathBuf::from("C:/config/instance.lock");
+        assert_eq!(
+            lock.with_extension("port"),
+            PathBuf::from("C:/config/instance.port")
+        );
+    }
 
     #[test]
     fn forwards_paths_to_the_existing_instance() {
@@ -223,15 +267,21 @@ mod tests {
             receive(stream, &tx, &wake);
         });
 
-        let path = std::env::temp_dir().join("notes.md");
+        let paths = [
+            std::env::temp_dir().join("notes with spaces.md"),
+            std::env::temp_dir().join("résumé.md"),
+        ];
         let mut stream = TcpStream::connect(address).unwrap();
-        send_request(&mut stream, std::slice::from_ref(&path)).unwrap();
+        send_request(&mut stream, &paths).unwrap();
+        // The server must receive the complete request without waiting for
+        // the client to close the connection.
+        for path in paths {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                Request::Open(path)
+            );
+        }
         drop(stream);
-
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-            Request::Open(path)
-        );
         server.join().unwrap();
     }
 }
