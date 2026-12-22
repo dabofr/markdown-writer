@@ -14,6 +14,7 @@ use eframe::egui::{
     TextEdit, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -136,6 +137,18 @@ struct Doc {
     /// While quitting: the person chose "Don't Save" for this one.
     discard: bool,
     history: History,
+    /// Cached table geometry. Rebuilt only when the document or layout inputs change.
+    table_cache: Option<TableLayoutCache>,
+}
+
+struct TableLayoutCache {
+    source_hash: u64,
+    available_width: u32,
+    base_font: u32,
+    line_height: u32,
+    face: Face,
+    options: table::TableOptions,
+    blocks: Arc<Vec<table::TableBlockLayout>>,
 }
 
 impl Doc {
@@ -143,6 +156,7 @@ impl Doc {
         Self {
             id,
             history: History::new(&text),
+            table_cache: None,
             saved_text: text.clone(),
             text,
             path,
@@ -185,6 +199,52 @@ impl Doc {
     fn is_file(&self, p: &Path) -> bool {
         let canon = |q: &Path| std::fs::canonicalize(q).unwrap_or_else(|_| q.to_path_buf());
         self.path.as_deref().is_some_and(|q| canon(q) == canon(p))
+    }
+
+    fn table_blocks(
+        &mut self,
+        available_width: f32,
+        base_font: f32,
+        line_height: f32,
+        face: Face,
+        options: table::TableOptions,
+        measure: &dyn Fn(&str, f32) -> f32,
+    ) -> Arc<Vec<table::TableBlockLayout>> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.text.hash(&mut hasher);
+        let source_hash = hasher.finish();
+        let width_bits = available_width.to_bits();
+        let font_bits = base_font.to_bits();
+        let line_height_bits = line_height.to_bits();
+        if let Some(cache) = &self.table_cache {
+            if cache.source_hash == source_hash
+                && cache.available_width == width_bits
+                && cache.base_font == font_bits
+                && cache.line_height == line_height_bits
+                && cache.face == face
+                && cache.options == options
+            {
+                return Arc::clone(&cache.blocks);
+            }
+        }
+        let blocks = Arc::new(table::layout_blocks(
+            &self.text,
+            available_width,
+            base_font,
+            line_height,
+            options,
+            measure,
+        ));
+        self.table_cache = Some(TableLayoutCache {
+            source_hash,
+            available_width: width_bits,
+            base_font: font_bits,
+            line_height: line_height_bits,
+            face,
+            options,
+            blocks: Arc::clone(&blocks),
+        });
+        blocks
     }
 
     fn selection(&self, ctx: &egui::Context) -> (usize, usize) {
@@ -1788,7 +1848,22 @@ impl EditorApp {
                     job.append(value, 0.0, egui::TextFormat::simple(FontId::new(font, fonts::family(look.face, false, false)), p.text));
                     ctx.fonts_mut(|f| f.layout_job(job)).size().x
                 };
-                let table_blocks = if mode == Mode::Source { Vec::new() } else { table::layout_blocks(&doc.text, editor_wrap_width, look.size, (look.size * 1.55).round(), table::TableOptions { max_lines: self.max_table_lines_enabled.then_some(self.max_table_lines), min_font: self.min_table_font_enabled.then_some(self.min_table_font) }, &measure_cell) };
+                let table_options = table::TableOptions {
+                    max_lines: self.max_table_lines_enabled.then_some(self.max_table_lines),
+                    min_font: self.min_table_font_enabled.then_some(self.min_table_font),
+                };
+                let table_blocks = if mode == Mode::Source {
+                    Arc::new(Vec::new())
+                } else {
+                    doc.table_blocks(
+                        editor_wrap_width,
+                        look.size,
+                        (look.size * 1.55).round(),
+                        look.face,
+                        table_options,
+                        &measure_cell,
+                    )
+                };
                 let table_w = if mode == Mode::Source { style::table_width(&doc.text, &look, mode, &env, editor_wrap_width, table_layout, min_table_font) } else { table_blocks.iter().filter(|b| b.horizontal_overflow).map(|b| b.column_widths.iter().sum::<f32>() + 12.0 * b.column_widths.len().saturating_sub(1) as f32).fold(0.0, f32::max) };
                 let render_content_w = content_w.max(table_w + line_number_width);
                 let render_page_w = render_content_w + 2.0 * pad_x as f32;
@@ -2505,5 +2580,38 @@ impl eframe::App for EditorApp {
                 other => self.menu_queue.push(other),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod table_cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn table_geometry_is_reused_until_layout_changes() {
+        let mut doc = Doc::new(
+            1,
+            "| A | B |\n|---|---|\n| alpha | beta |".into(),
+            None,
+        );
+        let calls = Cell::new(0);
+        let measure = |value: &str, _font: f32| {
+            calls.set(calls.get() + 1);
+            value.chars().count() as f32 * 7.0
+        };
+        let options = table::TableOptions::default();
+        let first = doc.table_blocks(300.0, 12.0, 18.0, Face::Sans, options, &measure);
+        assert_eq!(first.len(), 1);
+        let measured = calls.get();
+        assert!(measured > 0);
+
+        let second = doc.table_blocks(300.0, 12.0, 18.0, Face::Sans, options, &measure);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(calls.get(), measured);
+
+        let resized = doc.table_blocks(301.0, 12.0, 18.0, Face::Sans, options, &measure);
+        assert!(!Arc::ptr_eq(&first, &resized));
+        assert!(calls.get() > measured);
     }
 }

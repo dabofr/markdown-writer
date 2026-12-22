@@ -96,26 +96,64 @@ fn visual_lines(
             clipped: false,
         };
     }
+
+    // Measuring every growing character prefix makes a cell quadratic in its
+    // length. Find the longest fitting prefix with binary search instead.
+    let boundaries: Vec<usize> = value
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(value.len()))
+        .collect();
+    let char_count = boundaries.len() - 1;
     let mut lines = Vec::new();
     let mut line_start = 0;
-    let mut last_space = None;
-    let mut cursor = 0;
-    for (offset, ch) in value.char_indices() {
-        let end = offset + ch.len_utf8();
-        if ch.is_whitespace() {
-            last_space = Some(end);
+    while line_start < char_count {
+        let mut low = line_start + 1;
+        let mut high = char_count;
+        let mut best = line_start + 1; // Keep one character even if it is wider than the cell.
+        while low <= high {
+            let middle = low + (high - low) / 2;
+            let candidate = &value[boundaries[line_start]..boundaries[middle]];
+            if measure(candidate, font) <= width {
+                best = middle;
+                low = middle + 1;
+            } else {
+                high = middle - 1;
+            }
         }
-        if measure(&value[line_start..end], font) > width && offset > line_start {
-            let split = last_space.filter(|s| *s > line_start).unwrap_or(offset);
-            lines.push((source_start + line_start)..(source_start + split));
-            line_start = split;
-            last_space = None;
+
+        if best == char_count {
+            lines.push((source_start + boundaries[line_start])..(source_start + value.len()));
+            break;
         }
-        cursor = end;
+
+        // Prefer the last whitespace in the fitting prefix, matching the old
+        // greedy wrapping policy. If the next character is whitespace, keep it
+        // on the preceding line just as the previous character-by-character
+        // implementation did.
+        let mut split = best;
+        for index in line_start..best {
+            let ch = value[boundaries[index]..boundaries[index + 1]]
+                .chars()
+                .next()
+                .expect("character boundary must contain a character");
+            if ch.is_whitespace() {
+                split = index + 1;
+            }
+        }
+        if split == best {
+            let next = value[boundaries[best]..boundaries[best + 1]]
+                .chars()
+                .next()
+                .expect("character boundary must contain a character");
+            if next.is_whitespace() {
+                split = best + 1;
+            }
+        }
+        lines.push((source_start + boundaries[line_start])..(source_start + boundaries[split]));
+        line_start = split;
     }
-    if line_start <= cursor {
-        lines.push((source_start + line_start)..(source_start + cursor));
-    }
+
     let clipped = max_lines.is_some_and(|limit| lines.len() > limit.max(1));
     if let Some(limit) = max_lines {
         lines.truncate(limit.max(1));
@@ -585,5 +623,30 @@ mod tests {
             .map(|r| &source[r.clone()])
             .collect::<String>();
         assert_eq!(rebuilt, source);
+    }
+
+    #[test]
+    fn long_cell_wrapping_uses_sublinear_text_measurements() {
+        use std::cell::Cell;
+
+        let source = "x".repeat(1024);
+        let rows = vec![vec![0..source.len()]];
+        let calls = Cell::new(0);
+        let measure = |value: &str, _font: f32| {
+            calls.set(calls.get() + 1);
+            value.chars().count() as f32
+        };
+        let geometry = layout_table(
+            &source,
+            &rows,
+            64.0,
+            12.0,
+            18.0,
+            TableOptions::default(),
+            &measure,
+        );
+
+        assert_eq!(geometry.rows[0].cells[0].lines.len(), 16);
+        assert!(calls.get() < 200, "unexpectedly many measurements: {}", calls.get());
     }
 }
