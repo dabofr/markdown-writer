@@ -348,7 +348,8 @@ impl EditorApp {
             dark,
             face: Face::Sans,
             size: 17.0,
-            page_zoom: 1.0,
+            // Leave a visible workspace gutter around the page at first launch.
+            page_zoom: 0.95,
             page_margins: saved_settings.page_margins,
             show_outline: true,
             show_line_numbers: true,
@@ -1932,7 +1933,9 @@ impl EditorApp {
                                         .frame(Frame::NONE)
                                         .hint_text(hint)
                                         .desired_width(editor_width)
-                                        .desired_rows(24)
+                                        // The page supplies the viewport's minimum height. Keeping a
+                                        // 24-row minimum on the editor vertically offsets short documents.
+                                        .desired_rows(1)
                                         .lock_focus(true)
                                         .interactive(mode != Mode::Reading)
                                         .layouter(&mut layouter)
