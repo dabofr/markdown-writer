@@ -143,6 +143,7 @@ struct Doc {
 
 struct TableLayoutCache {
     source_hash: u64,
+    mode: Mode,
     available_width: u32,
     zoom: u32,
     base_font: u32,
@@ -204,6 +205,7 @@ impl Doc {
 
     fn table_blocks(
         &mut self,
+        mode: Mode,
         available_width: f32,
         zoom: f32,
         base_font: f32,
@@ -221,6 +223,7 @@ impl Doc {
         let line_height_bits = line_height.to_bits();
         if let Some(cache) = &self.table_cache {
             if cache.source_hash == source_hash
+                && cache.mode == mode
                 && cache.available_width == width_bits
                 && cache.zoom == zoom_bits
                 && cache.base_font == font_bits
@@ -241,6 +244,7 @@ impl Doc {
         ));
         self.table_cache = Some(TableLayoutCache {
             source_hash,
+            mode,
             available_width: width_bits,
             zoom: zoom_bits,
             base_font: font_bits,
@@ -1879,6 +1883,7 @@ impl EditorApp {
                     Arc::new(Vec::new())
                 } else {
                     doc.table_blocks(
+                        mode,
                         editor_wrap_width,
                         zoom,
                         look.size,
@@ -2641,21 +2646,31 @@ mod table_cache_tests {
             value.chars().count() as f32 * 7.0
         };
         let options = table::TableOptions::default();
-        let first = doc.table_blocks(300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
+        let first = doc.table_blocks(Mode::Live, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
         assert_eq!(first.len(), 1);
         let measured = calls.get();
         assert!(measured > 0);
 
-        let second = doc.table_blocks(300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
+        let second = doc.table_blocks(Mode::Live, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(calls.get(), measured);
 
-        let resized = doc.table_blocks(301.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
-        assert!(!Arc::ptr_eq(&first, &resized));
-        assert!(calls.get() > measured);
+        // A view change invalidates the cached geometry even if every other
+        // layout input is identical.
+        let reading = doc.table_blocks(Mode::Reading, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
+        assert!(!Arc::ptr_eq(&first, &reading));
+        let after_mode_change = calls.get();
+        assert!(after_mode_change > measured);
 
+        let back_to_live = doc.table_blocks(Mode::Live, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
+        assert!(!Arc::ptr_eq(&reading, &back_to_live));
+        assert!(calls.get() > after_mode_change);
+
+        let resized = doc.table_blocks(Mode::Live, 301.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
+        assert!(!Arc::ptr_eq(&back_to_live, &resized));
         let after_resize = calls.get();
-        let zoomed = doc.table_blocks(301.0, 1.1, 13.2, 19.8, Face::Sans, options, &measure);
+
+        let zoomed = doc.table_blocks(Mode::Live, 301.0, 1.1, 13.2, 19.8, Face::Sans, options, &measure);
         assert!(!Arc::ptr_eq(&resized, &zoomed));
         assert!(calls.get() > after_resize);
     }
