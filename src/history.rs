@@ -89,8 +89,9 @@ impl History {
         !self.redo.is_empty()
     }
 
-    /// Record the document as it is now. Call once a frame.
-    pub fn observe(&mut self, text: &str, sel: (usize, usize), time: f64) {
+    /// Record the document as it is now. Call once a frame. Returns whether
+    /// the text has changed.
+    pub fn observe(&mut self, text: &str, sel: (usize, usize), time: f64) -> bool {
         if text == self.now.text {
             // Only the cursor moved: remember it, so undo puts it back, and
             // let the next letter start a new step.
@@ -98,7 +99,7 @@ impl History {
                 self.now.sel = sel;
                 self.typing = None;
             }
-            return;
+            return false;
         }
         let kind = typing(&self.now.text, text);
         let joins = match (self.typing, kind) {
@@ -125,6 +126,7 @@ impl History {
         self.redo.clear();
         self.typing = kind;
         self.last_edit = time;
+        true
     }
 
     /// Step back. Returns the document to show.

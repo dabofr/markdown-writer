@@ -1,6 +1,10 @@
 //! Reading and writing text files the way they were found: Windows line
 //! endings and the byte order mark are put back when saving.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
+use std::path::Path;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Format {
     pub crlf: bool,
@@ -53,6 +57,21 @@ pub fn decode(bytes: &[u8]) -> Decoded {
 pub fn encode(text: &str, format: Format) -> String {
     let text = if format.crlf { text.replace('\n', "\r\n") } else { text.to_string() };
     if format.bom { format!("{BOM}{text}") } else { text }
+}
+
+/// Write a file, and wait until it has really reached the disk.
+pub fn write(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()
+}
+
+/// Stands for the contents of a file, to notice when another program changes
+/// it.
+pub fn mark(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]

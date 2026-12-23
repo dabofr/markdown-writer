@@ -7,6 +7,7 @@ struct Rig {
     ctx: egui::Context,
     app: EditorApp,
     time: f64,
+    focused: bool,
 }
 
 impl Rig {
@@ -16,7 +17,7 @@ impl Rig {
         app.mode = mode;
         app.docs = vec![Doc::new(1, text.to_string(), None)];
         app.next_id = 1;
-        let mut rig = Self { ctx, app, time: 0.0 };
+        let mut rig = Self { ctx, app, time: 0.0, focused: true };
         rig.frame(vec![]);
         rig.frame(vec![]);
         rig
@@ -27,7 +28,7 @@ impl Rig {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
             time: Some(self.time),
-            focused: true,
+            focused: self.focused,
             events,
             ..Default::default()
         };
@@ -357,4 +358,151 @@ fn bench() {
             println!("{name:26} {:5} Ko  {mode:?}: ouverture {open:8.1} ms | au repos {idle:7.2} ms/image | frappe {typing:7.2} ms/image", text.len() / 1024);
         }
     }
+}
+
+/// A folder of its own for a test that needs real files.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("markdown-writer-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    /// The app with automatic saving on and a file holding `bytes` open.
+    fn open(&self, bytes: &[u8]) -> (Rig, PathBuf) {
+        let p = self.0.join("note.md");
+        std::fs::write(&p, bytes).unwrap();
+        let mut r = Rig::new("", Mode::Live);
+        r.app.autosave = true;
+        r.app.open_path(&r.ctx.clone(), p.clone());
+        r.frame(vec![]);
+        r.frame(vec![]);
+        (r, p)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap()
+}
+
+impl Rig {
+    fn wait(&mut self, seconds: f64) {
+        self.time += seconds;
+        self.frame(vec![]);
+    }
+}
+
+#[test]
+fn autosave_waits_for_a_pause_and_keeps_line_endings() {
+    let dir = Folder::new("autosave");
+    let (mut r, p) = dir.open(b"un\r\ndeux\r\n");
+    r.typed("é");
+    r.wait(1.0);
+    assert_eq!(read(&p), "un\r\ndeux\r\n");
+    r.wait(1.5);
+    assert_eq!(read(&p), "éun\r\ndeux\r\n");
+    assert!(!r.app.doc().dirty());
+    // Undoing goes back in the file too.
+    r.key(Key::Z, CTRL);
+    r.wait(2.5);
+    assert_eq!(read(&p), "un\r\ndeux\r\n");
+    // Typing without a pause is saved all the same.
+    for _ in 0..12 {
+        r.typed("x");
+        r.wait(0.9);
+    }
+    assert!(read(&p).starts_with("xxxx"));
+}
+
+#[test]
+fn autosave_is_an_option() {
+    let dir = Folder::new("autosave-off");
+    assert!(!Settings::default().autosave);
+    let (mut r, p) = dir.open(b"un\n");
+    r.app.autosave = false;
+    r.typed("x");
+    r.wait(60.0);
+    let id = r.app.doc().id;
+    r.app.request(&r.ctx.clone(), Pending::Close(id));
+    assert_eq!(read(&p), "un\n");
+    assert!(r.app.pending.is_some());
+}
+
+#[test]
+fn autosave_never_overwrites_a_file_changed_elsewhere() {
+    let dir = Folder::new("autosave-conflict");
+    let (mut r, p) = dir.open(b"un\n");
+    std::fs::write(&p, "ailleurs\n").unwrap();
+    r.typed("x");
+    r.wait(3.0);
+    r.wait(30.0);
+    assert_eq!(read(&p), "ailleurs\n");
+    assert_eq!(r.app.doc().autosave.trouble, Some(Trouble::ChangedElsewhere));
+    // Closing asks, and saving by hand keeps this version.
+    let ctx = r.ctx.clone();
+    let id = r.app.doc().id;
+    r.app.request(&ctx, Pending::Close(id));
+    assert!(r.app.pending.take().is_some());
+    assert_eq!(read(&p), "ailleurs\n");
+    assert!(r.app.save(&ctx, false));
+    assert_eq!(read(&p), "xun\n");
+    r.typed("y");
+    r.wait(3.0);
+    assert_eq!(read(&p), "xyun\n");
+    // A file deleted elsewhere isn't brought back either.
+    std::fs::remove_file(&p).unwrap();
+    r.typed("z");
+    r.wait(3.0);
+    assert!(!p.exists() && r.app.doc().dirty());
+}
+
+#[test]
+fn autosave_leaves_older_encodings_and_new_documents_alone() {
+    let dir = Folder::new("autosave-encoding");
+    let (mut r, p) = dir.open(b"caf\xE9\n");
+    r.typed("x");
+    r.wait(3.0);
+    assert_eq!(std::fs::read(&p).unwrap(), b"caf\xE9\n");
+    assert!(r.app.save(&r.ctx.clone(), false));
+    r.typed("y");
+    r.wait(3.0);
+    assert_eq!(read(&p), "xycafé\n");
+    r.app.new_tab(&r.ctx.clone());
+    r.frame(vec![]);
+    r.typed("neuf");
+    r.wait(3.0);
+    assert!(r.app.doc().dirty() && r.app.doc().path.is_none());
+}
+
+#[test]
+fn autosave_on_leaving_the_window_and_on_closing() {
+    let dir = Folder::new("autosave-close");
+    let (mut r, p) = dir.open(b"un\n");
+    r.typed("x");
+    r.focused = false;
+    r.frame(vec![]);
+    assert_eq!(read(&p), "xun\n");
+    r.focused = true;
+    r.frame(vec![]);
+    r.typed("y");
+    let id = r.app.doc().id;
+    r.app.request(&r.ctx.clone(), Pending::Close(id));
+    assert!(r.app.pending.is_none());
+    assert!(read(&p).contains('y'), "{}", read(&p));
+    // "Don't Save" while quitting is respected.
+    let (mut r, p) = dir.open(b"un\n");
+    r.typed("x");
+    r.app.doc_mut().discard = true;
+    r.app.request(&r.ctx.clone(), Pending::Quit);
+    r.wait(3.0);
+    assert!(r.app.allow_close);
+    assert_eq!(read(&p), "un\n");
 }

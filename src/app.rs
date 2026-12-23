@@ -141,7 +141,38 @@ struct Doc {
     history: History,
     /// Line endings and such, to save the file the way it was.
     format: textfile::Format,
+    /// The file is in an older encoding until it is next saved.
+    converted: bool,
+    /// What the file held when last read or written (see `textfile::mark`).
+    on_disk: Option<u64>,
+    autosave: Autosave,
     cache: Cache,
+}
+
+/// Seconds without a change before an edited file is saved automatically.
+const AUTOSAVE_PAUSE: f64 = 2.0;
+/// Seconds after which it is saved even if the typing never stops.
+const AUTOSAVE_LONGEST: f64 = 10.0;
+/// Seconds before trying again when a file couldn't be saved.
+const AUTOSAVE_RETRY: f64 = 10.0;
+
+/// Where a document stands with automatic saving.
+#[derive(Default)]
+struct Autosave {
+    /// When the first change not yet saved was made.
+    since: Option<f64>,
+    /// When to save next.
+    due: Option<f64>,
+    /// Why the last try didn't save.
+    trouble: Option<Trouble>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Trouble {
+    /// Another program changed, moved or deleted the file. Only the person
+    /// can tell which version to keep.
+    ChangedElsewhere,
+    Failed,
 }
 
 /// Each table cell is a text box of its own, drawn over the room the page
@@ -164,6 +195,9 @@ impl Doc {
             id,
             history: History::new(&text),
             format: textfile::Format::default(),
+            converted: false,
+            on_disk: None,
+            autosave: Autosave::default(),
             cache: Cache::default(),
             saved_text: text.clone(),
             text,
@@ -179,6 +213,35 @@ impl Doc {
 
     fn dirty(&self) -> bool {
         self.text != self.saved_text
+    }
+
+    /// Write the document to a file, which becomes its own.
+    fn write_to(&mut self, p: PathBuf) -> std::io::Result<()> {
+        let contents = textfile::encode(&self.text, self.format);
+        if let Err(e) = textfile::write(&p, &contents) {
+            // A full disk can leave half a file. That was us, not another
+            // program: automatic saving may write over it.
+            if let (true, Ok(left)) = (self.path.as_ref() == Some(&p), std::fs::read(&p)) {
+                self.on_disk = Some(textfile::mark(&left));
+            }
+            return Err(e);
+        }
+        self.on_disk = Some(textfile::mark(contents.as_bytes()));
+        self.saved_text = self.text.clone();
+        self.converted = false;
+        self.autosave = Autosave::default();
+        if self.path.as_ref().map(|o| o.parent()) != Some(p.parent()) {
+            self.pictures.clear();
+        }
+        self.path = Some(p);
+        Ok(())
+    }
+
+    /// Can this document be saved without asking anything? A new one has no
+    /// file yet, and one in an older encoding is about to change encoding:
+    /// both wait for the person to save once.
+    fn can_autosave(&self) -> bool {
+        self.path.is_some() && !self.converted && !self.discard
     }
 
     fn name(&self) -> String {
@@ -261,6 +324,9 @@ pub struct EditorApp {
     page_margins: PageMargins,
     show_outline: bool,
     show_line_numbers: bool,
+    autosave: bool,
+    /// Did the window have the keyboard in the last frame?
+    had_focus: bool,
     min_table_font: f32,
     max_table_lines_enabled: bool,
     max_table_lines: usize,
@@ -339,6 +405,8 @@ impl EditorApp {
             page_margins: saved_settings.page_margins,
             show_outline: saved_settings.outline,
             show_line_numbers: saved_settings.line_numbers,
+            autosave: saved_settings.autosave,
+            had_focus: false,
             min_table_font: saved_settings.min_table_font as f32,
             max_table_lines_enabled: saved_settings.max_table_lines_enabled,
             max_table_lines: saved_settings.max_table_lines as usize,
@@ -521,6 +589,8 @@ impl EditorApp {
                 }
                 let mut doc = self.make_doc(file.text, Some(p));
                 doc.format = file.format;
+                doc.converted = file.converted;
+                doc.on_disk = Some(textfile::mark(&bytes));
                 self.add_doc(doc);
                 self.set_cursor(ctx, (0, 0));
                 let n = self.doc().name();
@@ -551,24 +621,84 @@ impl EditorApp {
             doc.path.clone()
         };
         let Some(p) = path else { return false };
-        match std::fs::write(&p, textfile::encode(&doc.text, doc.format)) {
+        match self.doc_mut().write_to(p.clone()) {
             Ok(()) => {
                 if !self.quiet {
                     recent::push(&mut self.recent, &p);
                 }
-                let doc = self.doc_mut();
-                doc.saved_text = doc.text.clone();
-                if doc.path.as_ref().map(|o| o.parent()) != Some(p.parent()) {
-                    doc.pictures.clear();
-                }
-                doc.path = Some(p);
-                let n = doc.name();
+                let n = self.doc().name();
                 self.say(ctx, format!("Saved {n}"));
                 true
             }
             Err(e) => {
                 self.say(ctx, format!("Couldn't save: {e}"));
                 false
+            }
+        }
+    }
+
+    /// Save one edited document without asking, unless that could lose
+    /// something. `now` is the time in seconds.
+    fn autosave_doc(&mut self, ctx: &egui::Context, i: usize, now: f64) {
+        let doc = &mut self.docs[i];
+        let Some(p) = doc.path.clone().filter(|_| doc.dirty() && doc.can_autosave()) else { return };
+        let read = std::fs::read(&p);
+        let changed = match &read {
+            Ok(bytes) => doc.on_disk != Some(textfile::mark(bytes)),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        let (trouble, message) = if changed {
+            let n = doc.name();
+            (Trouble::ChangedElsewhere, format!("Another program changed or moved {n}. Save it yourself to keep this version"))
+        } else {
+            match read.and_then(|_| doc.write_to(p)) {
+                Ok(()) => return,
+                Err(e) => (Trouble::Failed, format!("Couldn't save {} automatically: {e}", doc.name())),
+            }
+        };
+        let news = doc.autosave.trouble != Some(trouble);
+        doc.autosave = Autosave { since: None, due: Some(now + AUTOSAVE_RETRY), trouble: Some(trouble) };
+        if news {
+            self.say(ctx, message);
+        }
+    }
+
+    /// Save every edited document that can be, before closing.
+    fn autosave_now(&mut self, ctx: &egui::Context) {
+        if self.autosave && self.shot.is_none() {
+            let now = ctx.input(|i| i.time);
+            for i in 0..self.docs.len() {
+                self.autosave_doc(ctx, i, now);
+            }
+        }
+    }
+
+    /// Save the documents whose time has come. Call once a frame, saying
+    /// whether the current one has just changed.
+    fn autosave_tick(&mut self, ctx: &egui::Context, changed: bool) {
+        let (now, focus) = ctx.input(|i| (i.time, i.focused));
+        let left = std::mem::replace(&mut self.had_focus, focus) && !focus;
+        // While a dialog asks what to do with the changes, leave them alone.
+        if !self.autosave || self.shot.is_some() || self.pending.is_some() {
+            return;
+        }
+        for i in 0..self.docs.len() {
+            let current = i == self.active;
+            let doc = &mut self.docs[i];
+            if !doc.dirty() || !doc.can_autosave() {
+                doc.autosave = Autosave::default();
+                continue;
+            }
+            if changed && current {
+                let since = *doc.autosave.since.get_or_insert(now);
+                doc.autosave.due = Some((now + AUTOSAVE_PAUSE).min(since + AUTOSAVE_LONGEST));
+            }
+            let due = *doc.autosave.due.get_or_insert(now + AUTOSAVE_PAUSE);
+            if left || now >= due {
+                self.autosave_doc(ctx, i, now);
+            }
+            if let Some(due) = self.docs[i].autosave.due {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
             }
         }
     }
@@ -669,6 +799,7 @@ impl EditorApp {
     /// Close a tab or quit, first asking about unsaved changes. Quitting
     /// asks about each edited document in turn.
     fn request(&mut self, ctx: &egui::Context, action: Pending) {
+        self.autosave_now(ctx);
         match action {
             Pending::Close(id) => {
                 let Some(i) = self.docs.iter().position(|d| d.id == id) else { return };
@@ -1418,6 +1549,7 @@ impl EditorApp {
             zoom: (self.page_zoom * 100.0).round().clamp(50.0, 200.0) as u16,
             outline: self.show_outline,
             line_numbers: self.show_line_numbers,
+            autosave: self.autosave,
         };
         if current != self.saved_settings {
             settings::save(&current);
@@ -1505,6 +1637,7 @@ impl EditorApp {
             C::SaveAs => {
                 self.save(ctx, true);
             }
+            C::Autosave => self.autosave = !self.autosave,
             C::ExportPdf => self.export_pdf(ctx, None),
             C::ExportHtml => self.export_html(ctx),
             C::Quit => self.request(ctx, Pending::Quit),
@@ -1596,6 +1729,7 @@ impl EditorApp {
                 if ui.button("Save As…").clicked() {
                     self.save(&ctx, true);
                 }
+                ui.checkbox(&mut self.autosave, "Save automatically");
                 ui.separator();
                 if ui.button("Export as PDF…").clicked() {
                     self.export_pdf(&ctx, None);
@@ -1943,7 +2077,15 @@ impl EditorApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             let small = |s: String| RichText::new(s).size(12.0).color(p.muted);
-            let state = if doc.dirty() { "Edited" } else { "Saved" };
+            let state = match doc.autosave.trouble {
+                _ if !doc.dirty() => "Saved",
+                _ if !self.autosave => "Edited",
+                _ if doc.path.is_none() => "Edited (save once to choose a file)",
+                _ if doc.converted => "Edited (save once to convert to UTF-8)",
+                Some(Trouble::ChangedElsewhere) => "Not saved: file changed elsewhere",
+                Some(Trouble::Failed) => "Not saved: will try again",
+                None => "Edited",
+            };
             ui.label(RichText::new(doc.name()).size(12.0).color(p.text).strong());
             ui.label(small(state.to_string()));
             let now = ctx.input(|i| i.time);
@@ -2688,9 +2830,11 @@ impl EditorApp {
         }
 
         // Closing with unsaved changes asks first, one document at a time.
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.allow_close
-            && self.shot.is_none()
+        let closing = ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.shot.is_none();
+        if closing && self.pending.is_none() {
+            self.autosave_now(&ctx);
+        }
+        if closing
             && self.docs.iter().any(|d| d.dirty())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -2798,7 +2942,8 @@ impl EditorApp {
         let time = ctx.input(|i| i.time);
         let sel = self.selection(&ctx);
         let doc = self.doc_mut();
-        doc.history.observe(&doc.text, sel, time);
+        let changed = doc.history.observe(&doc.text, sel, time);
+        self.autosave_tick(&ctx, changed);
 
         self.persist_settings();
 
@@ -2808,6 +2953,7 @@ impl EditorApp {
             outline: self.show_outline,
             dark: self.dark,
             line_numbers: self.show_line_numbers,
+            autosave: self.autosave,
             margins: self.page_margins,
             max_table_lines_enabled: self.max_table_lines_enabled,
             max_table_lines: self.max_table_lines.clamp(1, 12) as u8,

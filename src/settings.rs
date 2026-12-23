@@ -24,6 +24,8 @@ pub struct Settings {
     pub zoom: u16,
     pub outline: bool,
     pub line_numbers: bool,
+    /// Write edited files without being asked to.
+    pub autosave: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +43,7 @@ impl Default for Settings {
             zoom: 95,
             outline: true,
             line_numbers: true,
+            autosave: false,
         }
     }
 }
@@ -103,6 +106,7 @@ fn parse(contents: &str) -> Settings {
             }
             "outline" => settings.outline = value.trim() != "false",
             "line_numbers" => settings.line_numbers = value.trim() != "false",
+            "autosave" => settings.autosave = value.trim() == "true",
             _ => {}
         }
     }
@@ -123,7 +127,7 @@ fn save_to(path: &std::path::Path, settings: &Settings) {
         }
     }
     let contents = format!(
-        "dark={}\nmax_table_lines_enabled={}\nmax_table_lines={}\nmin_table_font_enabled={}\nmin_table_font={}\npage_margins={}\nfont={}\ntext_size={}\nzoom={}\noutline={}\nline_numbers={}\n",
+        "dark={}\nmax_table_lines_enabled={}\nmax_table_lines={}\nmin_table_font_enabled={}\nmin_table_font={}\npage_margins={}\nfont={}\ntext_size={}\nzoom={}\noutline={}\nline_numbers={}\nautosave={}\n",
         settings.dark,
         settings.max_table_lines_enabled,
         settings.max_table_lines.clamp(1, 12),
@@ -135,6 +139,7 @@ fn save_to(path: &std::path::Path, settings: &Settings) {
         settings.zoom,
         settings.outline,
         settings.line_numbers,
+        settings.autosave,
     );
     let _ = std::fs::write(path, contents);
 }
@@ -189,6 +194,7 @@ mod tests {
         assert_eq!(value.dark, true);
         assert_eq!(value.min_table_font, 9);
         assert_eq!(value.max_table_lines, 3);
+        assert!(!value.autosave);
     }
 
     #[test]
@@ -210,6 +216,7 @@ mod tests {
             zoom: 120,
             outline: false,
             line_numbers: false,
+            autosave: true,
             ..Settings::default()
         };
         save_to(&path, &value);

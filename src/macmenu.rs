@@ -24,6 +24,7 @@ pub enum Command {
     CloseTab,
     Save,
     SaveAs,
+    Autosave,
     ExportPdf,
     ExportHtml,
     Quit,
@@ -73,6 +74,7 @@ pub struct State<'a> {
     pub outline: bool,
     pub dark: bool,
     pub line_numbers: bool,
+    pub autosave: bool,
     pub margins: PageMargins,
     pub max_table_lines_enabled: bool,
     pub max_table_lines: u8,
@@ -121,6 +123,7 @@ pub struct MacMenu {
     outline: CheckMenuItem,
     dark: CheckMenuItem,
     line_numbers: CheckMenuItem,
+    autosave: CheckMenuItem,
     margins: Vec<(PageMargins, CheckMenuItem)>,
     max_table_lines_enabled: CheckMenuItem,
     max_table_lines: Vec<(u8, CheckMenuItem)>,
@@ -165,6 +168,7 @@ impl MacMenu {
         .ok();
 
         let recent_menu = Submenu::new("Open Recent", true);
+        let autosave = it.check("Save Automatically", None, Command::Autosave);
         let file = Submenu::new("File", true);
         file.append_items(&[
             &it.item("New Tab", key(CMD, Code::KeyN), Command::NewTab),
@@ -174,6 +178,7 @@ impl MacMenu {
             &it.item("Close Tab", key(CMD, Code::KeyW), Command::CloseTab),
             &it.item("Save", key(CMD, Code::KeyS), Command::Save),
             &it.item("Save As…", key(CMD | SHIFT, Code::KeyS), Command::SaveAs),
+            &autosave,
             &sep(),
             &it.item("Export as PDF…", key(CMD, Code::KeyP), Command::ExportPdf),
             &it.item("Export as Web Page…", None, Command::ExportHtml),
@@ -329,6 +334,7 @@ impl MacMenu {
             outline,
             dark,
             line_numbers,
+            autosave,
             margins,
             max_table_lines_enabled,
             max_table_lines,
@@ -363,6 +369,7 @@ impl MacMenu {
         tick(&self.outline, s.outline);
         tick(&self.dark, s.dark);
         tick(&self.line_numbers, s.line_numbers);
+        tick(&self.autosave, s.autosave);
         for (m, item) in &self.margins {
             tick(item, *m == s.margins);
         }

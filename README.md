@@ -23,6 +23,7 @@ A desktop Markdown editor written in Rust, built on [egui](https://github.com/em
 - **Appearance**: light and dark themes, sans-serif (default) or serif font, and a text size from 12 to 26. Proper bold and italic faces are loaded from the system fonts (Georgia and similar on macOS and Windows, DejaVu or Liberation on Linux). If none are found, egui's built-in font is used.
 - **Tabs**: open several documents at once, each in its own tab with its own cursor, undo history and scroll position. Opening a Markdown file while the app is running sends it to the existing window; a file that's already open switches to its tab. A dot marks a tab with unsaved changes. Middle-click or × closes a tab, and quitting asks about each unsaved document in turn.
 - **Files**: Windows line endings are kept as found, and older (Windows-1252 or UTF-16) files are read with their accents and saved as UTF-8. New, Open (several files at once), Save, Save As, a recent documents list (the last 10), drag-and-drop to open, and a warning before unsaved changes are lost.
+- **Automatic saving** (off by default; File menu): writes an edited file two seconds after you stop typing, at least every ten seconds while you type, and when you leave the window, close the tab or quit. A new document has to be saved once first, to choose its file. If another program changed, moved or deleted the file in the meantime, it is not overwritten: the status bar says so, and saving it yourself keeps your version.
 
 ## Building and running
 
