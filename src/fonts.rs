@@ -23,7 +23,7 @@ pub enum Face {
     Sans,
 }
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Available {
     pub serif_bold: bool,
     pub serif_italic: bool,

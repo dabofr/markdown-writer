@@ -1,6 +1,6 @@
 //! Small persistent application preferences, stored beside recent documents and the instance lock.
 
-use crate::style::TableLayout;
+use crate::fonts::Face;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -13,25 +13,34 @@ pub enum PageMargins {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Settings {
     pub dark: bool,
-    // Kept for reading old settings files. The new table renderer does not use this mode.
-    pub table_layout: TableLayout,
     pub min_table_font: u8,
     pub max_table_lines_enabled: bool,
     pub max_table_lines: u8,
     pub min_table_font_enabled: bool,
     pub page_margins: PageMargins,
+    pub face: Face,
+    pub text_size: u8,
+    /// Page zoom, in per cent.
+    pub zoom: u16,
+    pub outline: bool,
+    pub line_numbers: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             dark: false,
-            table_layout: TableLayout::Fit,
             min_table_font: 11,
             max_table_lines_enabled: false,
             max_table_lines: 3,
             min_table_font_enabled: false,
             page_margins: PageMargins::Reduced,
+            face: Face::Sans,
+            text_size: 17,
+            // Leave a visible workspace gutter around the page at first launch.
+            zoom: 95,
+            outline: true,
+            line_numbers: true,
         }
     }
 }
@@ -62,14 +71,6 @@ fn parse(contents: &str) -> Settings {
         };
         match key.trim() {
             "dark" => settings.dark = value.trim() == "true",
-            // Read legacy values so upgrading does not break existing installations.
-            "table_layout" => {
-                settings.table_layout = match value.trim() {
-                    "overflow" => TableLayout::Overflow,
-                    "min_font" => TableLayout::MinFont,
-                    _ => TableLayout::Fit,
-                }
-            }
             "min_table_font" => {
                 if let Ok(n) = value.trim().parse::<u8>() {
                     settings.min_table_font = n.clamp(6, 14);
@@ -89,6 +90,19 @@ fn parse(contents: &str) -> Settings {
                     _ => PageMargins::Reduced,
                 }
             }
+            "font" => settings.face = if value.trim() == "serif" { Face::Serif } else { Face::Sans },
+            "text_size" => {
+                if let Ok(n) = value.trim().parse::<u8>() {
+                    settings.text_size = n.clamp(12, 26);
+                }
+            }
+            "zoom" => {
+                if let Ok(n) = value.trim().parse::<u16>() {
+                    settings.zoom = n.clamp(50, 200);
+                }
+            }
+            "outline" => settings.outline = value.trim() != "false",
+            "line_numbers" => settings.line_numbers = value.trim() != "false",
             _ => {}
         }
     }
@@ -109,13 +123,18 @@ fn save_to(path: &std::path::Path, settings: &Settings) {
         }
     }
     let contents = format!(
-        "dark={}\nmax_table_lines_enabled={}\nmax_table_lines={}\nmin_table_font_enabled={}\nmin_table_font={}\npage_margins={}\n",
+        "dark={}\nmax_table_lines_enabled={}\nmax_table_lines={}\nmin_table_font_enabled={}\nmin_table_font={}\npage_margins={}\nfont={}\ntext_size={}\nzoom={}\noutline={}\nline_numbers={}\n",
         settings.dark,
         settings.max_table_lines_enabled,
         settings.max_table_lines.clamp(1, 12),
         settings.min_table_font_enabled,
         settings.min_table_font.clamp(6, 14),
         match settings.page_margins { PageMargins::Reduced => "reduced", PageMargins::Normal => "normal", PageMargins::Large => "large" },
+        match settings.face { Face::Sans => "sans", Face::Serif => "serif" },
+        settings.text_size,
+        settings.zoom,
+        settings.outline,
+        settings.line_numbers,
     );
     let _ = std::fs::write(path, contents);
 }
@@ -168,7 +187,6 @@ mod tests {
     fn old_settings_files_remain_readable() {
         let value = parse("dark=true\ntable_layout=overflow\nmin_table_font=9\n");
         assert_eq!(value.dark, true);
-        assert_eq!(value.table_layout, TableLayout::Overflow);
         assert_eq!(value.min_table_font, 9);
         assert_eq!(value.max_table_lines, 3);
     }
@@ -187,6 +205,11 @@ mod tests {
             max_table_lines: 4,
             min_table_font_enabled: false,
             min_table_font: 12,
+            face: Face::Serif,
+            text_size: 21,
+            zoom: 120,
+            outline: false,
+            line_numbers: false,
             ..Settings::default()
         };
         save_to(&path, &value);

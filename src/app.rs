@@ -6,15 +6,17 @@ use crate::markdown::{self, LineKind};
 use crate::pdf;
 use crate::recent;
 use crate::settings::{self, PageMargins, Settings};
-use crate::style::{self, Deco, Env, Look, Mode, Palette, TableLayout};
-use crate::table;
+use crate::page::{Cache, Facts, Setup, Sheet};
+use crate::style::{self, CellMeasure, Deco, Look, Mode, Page, Palette, Rows};
+use crate::table::{self, TableOptions};
+use crate::textfile;
 use eframe::egui::{
     self, text::CCursor, text::CCursorRange, text::LayoutJob, Align, Align2, Color32, ColorImage, CornerRadius, FontId,
     Frame, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke,
     TextEdit, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -128,8 +130,8 @@ struct Doc {
     saved_text: String,
     path: Option<PathBuf>,
     pictures: HashMap<String, Picture>,
-    /// Which characters were hidden symbols in the last frame.
-    mask: Vec<bool>,
+    /// The table cell being typed in, as of the last frame.
+    cell: Option<ActiveCell>,
     scroll_to: Option<usize>,
     /// Scroll just enough to show this character (a search match).
     reveal: Option<usize>,
@@ -137,20 +139,23 @@ struct Doc {
     /// While quitting: the person chose "Don't Save" for this one.
     discard: bool,
     history: History,
-    /// Cached table geometry. Rebuilt only when the document or layout inputs change.
-    table_cache: Option<TableLayoutCache>,
+    /// Line endings and such, to save the file the way it was.
+    format: textfile::Format,
+    cache: Cache,
 }
 
-struct TableLayoutCache {
-    source_hash: u64,
-    mode: Mode,
-    available_width: u32,
-    zoom: u32,
-    base_font: u32,
-    line_height: u32,
-    face: Face,
-    options: table::TableOptions,
-    blocks: Arc<Vec<table::TableBlockLayout>>,
+/// Each table cell is a text box of its own, drawn over the room the page
+/// leaves for it. The page's own cursor follows the one in the cell, so that
+/// commands work the same everywhere.
+struct ActiveCell {
+    /// The characters of the document in this cell.
+    chars: Range<usize>,
+    mask: Vec<bool>,
+    /// What the page's selection was set to, to follow this cell.
+    followed: (usize, usize),
+    /// Is the cursor on the first or last line of the cell?
+    first_line: bool,
+    last_line: bool,
 }
 
 impl Doc {
@@ -158,12 +163,13 @@ impl Doc {
         Self {
             id,
             history: History::new(&text),
-            table_cache: None,
+            format: textfile::Format::default(),
+            cache: Cache::default(),
             saved_text: text.clone(),
             text,
             path,
             pictures: HashMap::new(),
-            mask: Vec::new(),
+            cell: None,
             scroll_to: None,
             reveal: None,
             scroll_top: true,
@@ -203,65 +209,13 @@ impl Doc {
         self.path.as_deref().is_some_and(|q| canon(q) == canon(p))
     }
 
-    fn table_blocks(
-        &mut self,
-        mode: Mode,
-        available_width: f32,
-        zoom: f32,
-        base_font: f32,
-        line_height: f32,
-        face: Face,
-        options: table::TableOptions,
-        measure: &dyn Fn(&str, f32) -> f32,
-    ) -> Arc<Vec<table::TableBlockLayout>> {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.text.hash(&mut hasher);
-        let source_hash = hasher.finish();
-        let width_bits = available_width.to_bits();
-        let zoom_bits = zoom.to_bits();
-        let font_bits = base_font.to_bits();
-        let line_height_bits = line_height.to_bits();
-        if let Some(cache) = &self.table_cache {
-            if cache.source_hash == source_hash
-                && cache.mode == mode
-                && cache.available_width == width_bits
-                && cache.zoom == zoom_bits
-                && cache.base_font == font_bits
-                && cache.line_height == line_height_bits
-                && cache.face == face
-                && cache.options == options
-            {
-                return Arc::clone(&cache.blocks);
-            }
-        }
-        let blocks = Arc::new(table::layout_blocks(
-            &self.text,
-            available_width,
-            base_font,
-            line_height,
-            options,
-            measure,
-        ));
-        self.table_cache = Some(TableLayoutCache {
-            source_hash,
-            mode,
-            available_width: width_bits,
-            zoom: zoom_bits,
-            base_font: font_bits,
-            line_height: line_height_bits,
-            face,
-            options,
-            blocks: Arc::clone(&blocks),
-        });
-        blocks
+    fn facts(&mut self) -> Arc<Facts> {
+        self.cache.facts(&self.text)
     }
 
     fn selection(&self, ctx: &egui::Context) -> (usize, usize) {
         let len = self.text.chars().count();
-        egui::TextEdit::load_state(ctx, self.editor_id())
-            .and_then(|s| s.cursor.char_range())
-            .map(|r| (r.secondary.index.0.min(len), r.primary.index.0.min(len)))
-            .unwrap_or((len, len))
+        load_selection(ctx, self.editor_id()).map_or((len, len), |(a, b)| (a.min(len), b.min(len)))
     }
 
     fn set_cursor(&self, ctx: &egui::Context, sel: (usize, usize)) {
@@ -271,11 +225,24 @@ impl Doc {
 
     /// Set the editor's selection without moving the keyboard focus to it.
     fn select(&self, ctx: &egui::Context, sel: (usize, usize)) {
-        let id = self.editor_id();
-        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(sel.0), CCursor::new(sel.1))));
-        egui::TextEdit::store_state(ctx, id, state);
+        store_selection(ctx, self.editor_id(), sel);
     }
+}
+
+/// The selection of a text box, as (anchor, cursor) characters.
+fn load_selection(ctx: &egui::Context, id: Id) -> Option<(usize, usize)> {
+    let range = TextEdit::load_state(ctx, id)?.cursor.char_range()?;
+    Some((range.secondary.index.0, range.primary.index.0))
+}
+
+fn store_selection(ctx: &egui::Context, id: Id, sel: (usize, usize)) {
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange {
+        primary: CCursor::new(sel.1),
+        secondary: CCursor::new(sel.0),
+        h_pos: None,
+    }));
+    TextEdit::store_state(ctx, id, state);
 }
 
 pub struct EditorApp {
@@ -294,7 +261,6 @@ pub struct EditorApp {
     page_margins: PageMargins,
     show_outline: bool,
     show_line_numbers: bool,
-    table_layout: TableLayout,
     min_table_font: f32,
     max_table_lines_enabled: bool,
     max_table_lines: usize,
@@ -307,6 +273,8 @@ pub struct EditorApp {
     title: String,
     shot: Option<Shot>,
     first_frame: bool,
+    /// Room the toolbar needs on one row, with long and with short labels.
+    toolbar_widths: [f32; 2],
     applied_dark: Option<bool>,
     link: Option<LinkDialog>,
     find: FindBar,
@@ -333,12 +301,27 @@ impl EditorApp {
         start: Startup,
         instance: Option<crate::instance::Instance>,
     ) -> Self {
-        let fonts = fonts::install(&cc.egui_ctx);
-        #[cfg(target_os = "macos")]
-        crate::macopen::set_waker(&cc.egui_ctx);
         let quiet = screenshot.is_some() || start.export_pdf.is_some();
-        let saved_settings = settings::load();
+        Self::with_context(&cc.egui_ctx, open, screenshot, start, instance, quiet)
+    }
+
+    /// Everything `new` does, from a bare egui context: the tests drive the
+    /// whole app this way, without a window.
+    fn with_context(
+        ctx: &egui::Context,
+        open: Vec<PathBuf>,
+        screenshot: Option<PathBuf>,
+        start: Startup,
+        instance: Option<crate::instance::Instance>,
+        quiet: bool,
+    ) -> Self {
+        let fonts = fonts::install(ctx);
+        #[cfg(target_os = "macos")]
+        crate::macopen::set_waker(ctx);
+        let mut saved_settings = settings::load();
         let dark = start.dark || saved_settings.dark;
+        // `--dark` is for this run only: it isn't a change to remember.
+        saved_settings.dark = dark;
         let mut app = Self {
             docs: vec![Doc::new(0, SAMPLE.to_string(), None)],
             active: 0,
@@ -350,14 +333,12 @@ impl EditorApp {
                 _ => Mode::Live,
             },
             dark,
-            face: Face::Sans,
-            size: 17.0,
-            // Leave a visible workspace gutter around the page at first launch.
-            page_zoom: 0.95,
+            face: saved_settings.face,
+            size: f32::from(saved_settings.text_size),
+            page_zoom: f32::from(saved_settings.zoom) / 100.0,
             page_margins: saved_settings.page_margins,
-            show_outline: true,
-            show_line_numbers: true,
-            table_layout: TableLayout::Fit,
+            show_outline: saved_settings.outline,
+            show_line_numbers: saved_settings.line_numbers,
             min_table_font: saved_settings.min_table_font as f32,
             max_table_lines_enabled: saved_settings.max_table_lines_enabled,
             max_table_lines: saved_settings.max_table_lines as usize,
@@ -375,6 +356,7 @@ impl EditorApp {
                 done: Arc::new(AtomicBool::new(false)),
             }),
             first_frame: true,
+            toolbar_widths: [0.0; 2],
             applied_dark: None,
             link: None,
             find: FindBar {
@@ -387,16 +369,16 @@ impl EditorApp {
             quiet,
             instance,
             #[cfg(target_os = "macos")]
-            mac_menu: crate::macmenu::MacMenu::install(&cc.egui_ctx),
+            mac_menu: crate::macmenu::MacMenu::install(ctx),
             #[cfg(target_os = "macos")]
             menu_queue: Vec::new(),
         };
         if let Some(instance) = &app.instance {
-            instance.set_waker(&cc.egui_ctx);
+            instance.set_waker(ctx);
         }
         let mut all_ok = true;
         for p in open {
-            all_ok &= app.open_path(&cc.egui_ctx, p);
+            all_ok &= app.open_path(ctx, p);
         }
         if all_ok {
             app.message = None;
@@ -533,15 +515,16 @@ impl EditorApp {
         }
         match std::fs::read(&p) {
             Ok(bytes) => {
-                let t = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+                let file = textfile::decode(&bytes);
                 if !self.quiet {
                     recent::push(&mut self.recent, &p);
                 }
-                let doc = self.make_doc(t, Some(p));
+                let mut doc = self.make_doc(file.text, Some(p));
+                doc.format = file.format;
                 self.add_doc(doc);
                 self.set_cursor(ctx, (0, 0));
                 let n = self.doc().name();
-                self.say(ctx, format!("Opened {n}"));
+                self.say(ctx, if file.converted { format!("Opened {n} (older text encoding; saving will use UTF-8)") } else { format!("Opened {n}") });
                 true
             }
             Err(e) => {
@@ -568,7 +551,7 @@ impl EditorApp {
             doc.path.clone()
         };
         let Some(p) = path else { return false };
-        match std::fs::write(&p, &doc.text) {
+        match std::fs::write(&p, textfile::encode(&doc.text, doc.format)) {
             Ok(()) => {
                 if !self.quiet {
                     recent::push(&mut self.recent, &p);
@@ -619,15 +602,42 @@ impl EditorApp {
         };
         let wrap = pdf::content_width() * scale;
         let sizes = doc.picture_sizes();
-        let measure = |job: LayoutJob| ctx.fonts_mut(|f| f.layout_job(job)).size().x;
-        let env = Env {
-            measure: &measure,
-            images: &sizes,
-        };
-        let job = style::layout(&doc.text, &look, Mode::Reading, wrap, TableLayout::Fit, 8.0, &env);
-        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        let lay = |job: LayoutJob| ctx.fonts_mut(|f| f.layout_job(job));
         let lines = markdown::lines(&doc.text);
-        let decos = style::decorations(&doc.text, &lines, &galley, Pos2::ZERO, wrap, &look, Mode::Reading, &sizes, true);
+        let setup = table::Setup {
+            available: wrap,
+            base_font: look.size,
+            unit: look.unit,
+            options: TableOptions { max_lines: None, min_font: Some(8.0 * scale), force_fit: false },
+        };
+        let measure = CellMeasure { ctx, look };
+        let mut tables = table::Cache::default().blocks(&doc.text, &lines, setup, &measure);
+        if tables.iter().any(|t| t.geometry.overflow) {
+            // Paper can't scroll: cut words rather than run off the page.
+            let options = TableOptions { force_fit: true, ..setup.options };
+            for t in tables.iter_mut().filter(|t| t.geometry.overflow) {
+                let source = &doc.text[t.start_byte..lines[t.first_line + t.line_count - 1].range.end];
+                let small = table::Setup { base_font: 8.0 * scale, options, ..setup };
+                t.geometry = Arc::new(table::layout(source, small, &measure));
+            }
+        }
+        let page = Page { mode: Mode::Reading, wrap, width: wrap, tables: &tables, images: &sizes };
+        let galley = lay(style::layout(&doc.text, &lines, &look, &page, &lay));
+        let decos = style::decorations(&doc.text, &lines, &galley, &Rows::new(&galley), &look, &page);
+        let mut texts = vec![(galley, Pos2::ZERO)];
+        for (block, spans) in tables.iter().zip(&decos.tables) {
+            let g = &block.geometry;
+            let cell_look = Look { size: g.font, ..look };
+            for (row, (top, bottom)) in g.rows.iter().zip(spans) {
+                for (k, (cell, left)) in row.cells.iter().zip(g.lefts()).enumerate() {
+                    let width = g.columns[k] - 2.0 * g.pad_x;
+                    let job = style::cell_job(&doc.text[block.cell_bytes(cell)], &cell_look, width, row.header, g.aligns[k]);
+                    let galley = lay(job);
+                    let y = (top + bottom - galley.size().y) / 2.0;
+                    texts.push((galley, Pos2::new(left + g.pad_x + width * g.aligns[k].to_factor(), y)));
+                }
+            }
+        }
         let imgs: HashMap<String, Arc<ColorImage>> = doc
             .pictures
             .iter()
@@ -636,7 +646,7 @@ impl EditorApp {
                 Picture::Failed => None,
             })
             .collect();
-        pdf::render(&galley, &decos, &imgs, &doc.stem(), look.palette.muted, 1.0 / scale)
+        pdf::render(&texts, &decos, &imgs, &doc.stem(), look.palette.muted, 1.0 / scale)
     }
 
     fn export_pdf(&mut self, ctx: &egui::Context, to: Option<PathBuf>) {
@@ -700,7 +710,6 @@ impl EditorApp {
         let len = snap.text.chars().count();
         let sel = (snap.sel.0.min(len), snap.sel.1.min(len));
         doc.text = snap.text;
-        doc.mask.clear();
         doc.reveal = Some(sel.1);
         if reading {
             doc.select(ctx, sel);
@@ -711,8 +720,9 @@ impl EditorApp {
 
     // ------------------------------------------------------------ find and replace
 
-    fn matches(&self) -> Vec<(usize, usize)> {
-        find::find_all(&self.doc().text, &self.find.query, self.find.opts)
+    fn matches(&mut self) -> Arc<Vec<(usize, usize)>> {
+        let doc = &mut self.docs[self.active];
+        doc.cache.matches(&doc.text, &self.find.query, self.find.opts)
     }
 
     /// The selection with its start first.
@@ -740,12 +750,15 @@ impl EditorApp {
         self.focus_editor(ctx);
     }
 
-    /// Where searching carries on from: the selection, or in the Reading
-    /// view (which has none) the match last gone to.
+    /// Where searching carries on from: the selection, or the match last gone
+    /// to when the selection doesn't show it. The Reading view has none, and
+    /// a text box without the keyboard only keeps the end of its selection.
     fn find_anchor(&self, ctx: &egui::Context) -> (usize, usize) {
+        let sel = self.sorted_selection(ctx);
+        let elsewhere = !ctx.memory(|m| m.has_focus(self.doc().editor_id()));
         match self.find.at {
-            Some((id, m)) if self.mode == Mode::Reading && id == self.doc().id => m,
-            _ => self.sorted_selection(ctx),
+            Some((id, m)) if id == self.doc().id && (self.mode == Mode::Reading || (elsewhere && sel == (m.1, m.1))) => m,
+            _ => sel,
         }
     }
 
@@ -822,7 +835,7 @@ impl Doc {
         if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("data:") {
             return None;
         }
-        let u = url.strip_prefix("file://").unwrap_or(url).replace("%20", " ");
+        let u = decode_percent(url.strip_prefix("file://").unwrap_or(url));
         let p = PathBuf::from(u);
         if p.is_absolute() {
             return Some(p);
@@ -837,7 +850,7 @@ impl Doc {
         if !self.text.contains("![") {
             return;
         }
-        for l in markdown::lines(&self.text) {
+        for l in &self.facts().lines {
             if l.kind != LineKind::Paragraph {
                 continue;
             }
@@ -848,7 +861,7 @@ impl Doc {
             }
             let entry = self
                 .resolve_picture(&url)
-                .and_then(|p| image::open(p).ok())
+                .and_then(|p| open_picture(&p))
                 .map(|img| {
                     let img = if img.width() > 1600 || img.height() > 1600 { img.thumbnail(1600, 1600) } else { img };
                     let rgba = img.to_rgba8();
@@ -871,79 +884,176 @@ impl Doc {
             .collect()
     }
 
-    /// After the editor moved the cursor: step over hidden symbols so every
-    /// arrow press moves visibly, and never leave the cursor inside one.
-    fn fix_cursor(&self, ctx: &egui::Context, prev: usize, text_changed: bool) {
+}
+
+/// `%C3%A9` and the like in an address, as the letters they stand for.
+fn decode_percent(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| char::from(c).to_digit(16).map(|d| d as u8);
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push(h * 16 + l);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Load a picture, going by its contents rather than its name, and the right
+/// way up: cameras note which way they were held.
+fn open_picture(path: &Path) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    let turn = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(turn);
+    Some(img)
+}
+
+/// The character drawn at a point of a laid-out text, if there is one.
+fn char_under(galley: &egui::Galley, pos: Vec2) -> Option<usize> {
+    let c = galley.cursor_from_pos(pos).index.0;
+    let x = |i: usize| galley.pos_from_cursor(CCursor::new(i));
+    let i = if pos.x < x(c).min.x { c.checked_sub(1)? } else { c };
+    let (from, to) = (x(i), x(i + 1));
+    (from.y_range().contains(pos.y) && (from.min.x..=to.max.x).contains(&pos.x)).then_some(i)
+}
+
+impl Doc {
+    /// If something else than typing in the cell (a command, a search) moved
+    /// the page's cursor, leave the cell and go there.
+    fn check_cell(&mut self, ctx: &egui::Context) {
         let id = self.editor_id();
-        let Some(mut state) = egui::TextEdit::load_state(ctx, id) else { return };
-        let Some(range) = state.cursor.char_range() else { return };
-        let mask = &self.mask;
-        let len = self.text.chars().count();
-        if mask.len() != len {
+        let Some(cell) = &self.cell else { return };
+        if load_selection(ctx, id) != Some(cell.followed) || ctx.memory(|m| m.has_focus(id)) {
+            self.cell = None;
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
+    /// The cursor stands in a table: hand the keyboard to the text box of
+    /// that cell. `arrow` tells that an arrow key brought it there.
+    fn enter_cell(&self, ctx: &egui::Context, text: &str, sheet: &Sheet, arrow: bool) {
+        let id = self.editor_id();
+        if !ctx.memory(|m| m.has_focus(id)) {
             return;
         }
-        let c = range.primary.index.0.min(len);
-        let (right, left, shift) = ctx.input(|i| {
-            let plain = i.modifiers.matches_logically(Modifiers::NONE) || i.modifiers.matches_logically(Modifiers::SHIFT);
-            (
-                plain && i.key_pressed(Key::ArrowRight),
-                plain && i.key_pressed(Key::ArrowLeft),
-                i.modifiers.shift,
-            )
-        });
-        let mut n = c;
-        if !text_changed && c.abs_diff(prev) == 1 && (right || left) {
-            n = prev;
-            if right && c > prev {
-                while n < len {
-                    let h = mask[n];
-                    n += 1;
-                    if !h {
-                        break;
-                    }
+        let Some((a, b)) = load_selection(ctx, id) else { return };
+        let line = sheet.facts.line_at(b);
+        let Some((bi, block)) = sheet.tables.iter().enumerate().find(|(_, t)| (t.first_line..t.first_line + t.line_count).contains(&line))
+        else {
+            return;
+        };
+        let rows = &block.geometry.rows;
+        let row = match rows.iter().position(|r| block.first_line + r.line == line) {
+            Some(r) => r,
+            // The line of dashes: stay while it is being typed.
+            None if arrow => match rows.iter().rposition(|r| block.first_line + r.line < line) {
+                Some(r) => r,
+                None => return,
+            },
+            None => return,
+        };
+        let info = &sheet.facts.lines[block.first_line + rows[row].line];
+        let raw = &text[info.range.clone()];
+        let at = edit::byte_at(raw, b.saturating_sub(info.start_char));
+        let column = markdown::table_cell_ranges(raw).iter().rposition(|r| r.start <= at).unwrap_or(0);
+        let Some(cell) = rows[row].cells.get(column) else { return };
+        let chars = block.cell_chars(cell);
+        if a != b && !(chars.start <= a && a <= chars.end && chars.start <= b && b <= chars.end) {
+            return; // A selection that goes beyond one cell.
+        }
+        let inside = |c: usize| c.clamp(chars.start, chars.end) - chars.start;
+        let cell_id = cell_id(self.id, bi, row, column);
+        store_selection(ctx, cell_id, (inside(a), inside(b)));
+        ctx.memory_mut(|m| m.request_focus(cell_id));
+        ctx.request_repaint();
+    }
+}
+
+/// Is there nothing to see between a position in a cell and its edge?
+fn hidden_until(mask: &[bool], len: usize, at: usize, left: bool) -> bool {
+    let mut rest = if left { 0..at } else { at..len };
+    rest.all(|i| mask.get(i).copied().unwrap_or(false))
+}
+
+fn cell_id(doc: u64, table: usize, row: usize, column: usize) -> Id {
+    Id::unique(("table-cell", doc, table, row, column))
+}
+
+/// After a text box moved its cursor: step over hidden symbols so every
+/// arrow press moves visibly, and never leave the cursor inside one.
+fn fix_cursor(ctx: &egui::Context, id: Id, text: &str, mask: &[bool], prev: usize, text_changed: bool) {
+    let Some(mut state) = egui::TextEdit::load_state(ctx, id) else { return };
+    let Some(range) = state.cursor.char_range() else { return };
+    let len = mask.len();
+    let c = range.primary.index.0.min(len);
+    let (right, left, shift) = ctx.input(|i| {
+        let plain = i.modifiers.matches_logically(Modifiers::NONE) || i.modifiers.matches_logically(Modifiers::SHIFT);
+        (
+            plain && i.key_pressed(Key::ArrowRight),
+            plain && i.key_pressed(Key::ArrowLeft),
+            i.modifiers.shift,
+        )
+    });
+    let mut n = c;
+    if !text_changed && c.abs_diff(prev) == 1 && (right || left) {
+        n = prev;
+        if right && c > prev {
+            while n < len {
+                let h = mask[n];
+                n += 1;
+                if !h {
+                    break;
                 }
-            } else if left && c < prev {
-                while n > 0 {
-                    let h = mask[n - 1];
-                    n -= 1;
-                    if !h {
-                        break;
-                    }
+            }
+        } else if left && c < prev {
+            while n > 0 {
+                let h = mask[n - 1];
+                n -= 1;
+                if !h {
+                    break;
                 }
-            } else {
-                n = c;
+            }
+        } else {
+            n = c;
+        }
+    }
+    // Never sit in front of a hidden heading / list symbol at the start of a line.
+    if n < len && mask[n] {
+        let before = &text[..edit::byte_at(text, n)];
+        let line = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
+        let start = n - line.chars().count();
+        if line.chars().zip(start..).all(|(c, i)| mask[i] || c == ' ') {
+            while n < len && mask[n] {
+                n += 1;
             }
         }
-        // Never sit in front of a hidden heading / list symbol at the start of a line.
-        let chars: Vec<char> = self.text.chars().collect();
-        if n < len && mask[n] {
-            let mut ls = n;
-            while ls > 0 && chars[ls - 1] != '\n' {
-                ls -= 1;
+    }
+    // Not between two hidden symbols.
+    if n > 0 && n < len && mask[n - 1] && mask[n] {
+        if left && n < prev {
+            while n > 0 && mask[n - 1] {
+                n -= 1;
             }
-            if (ls..n).all(|i| mask[i] || chars[i] == ' ') {
-                while n < len && mask[n] {
-                    n += 1;
-                }
-            }
-        }
-        // Not between two hidden symbols.
-        if n > 0 && n < len && mask[n - 1] && mask[n] && chars[n] != '\n' {
-            if left && n < prev {
-                while n > 0 && mask[n - 1] {
-                    n -= 1;
-                }
-            } else {
-                while n < len && mask[n] {
-                    n += 1;
-                }
+        } else {
+            while n < len && mask[n] {
+                n += 1;
             }
         }
-        if n != c {
-            let secondary = if shift { range.secondary } else { CCursor::new(n) };
-            state.cursor.set_char_range(Some(CCursorRange::two(secondary, CCursor::new(n))));
-            egui::TextEdit::store_state(ctx, id, state);
-        }
+    }
+    if n != c {
+        let secondary = if shift { range.secondary } else { CCursor::new(n) };
+        state.cursor.set_char_range(Some(CCursorRange::two(secondary, CCursor::new(n))));
+        egui::TextEdit::store_state(ctx, id, state);
     }
 }
 
@@ -962,21 +1072,11 @@ impl EditorApp {
             .and_then(|d| d.parent())
             .and_then(|dir| p.strip_prefix(dir).ok().map(|r| r.to_path_buf()))
             .unwrap_or_else(|| p.clone());
-        let addr = rel.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+        let addr = rel.to_string_lossy().replace('\\', "/");
+        let addr = [("%", "%25"), (" ", "%20"), ("(", "%28"), (")", "%29")].iter().fold(addr, |a, (c, code)| a.replace(c, code));
         let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "picture".into());
         let md = format!("![{name}]({addr})");
-        self.apply(ctx, |t, s| {
-            let at = s.0.max(s.1);
-            let bi = edit::byte_at(t, at);
-            let ls = t[..bi].rfind('\n').map(|i| i + 1).unwrap_or(0);
-            let le = t[bi..].find('\n').map(|i| bi + i).unwrap_or(t.len());
-            let empty = t[ls..le].trim().is_empty();
-            let (pos, ins) = if empty { (ls, format!("{md}\n")) } else { (le, format!("\n\n{md}\n")) };
-            let pc = edit::char_at(t, pos);
-            t.insert_str(pos, &ins);
-            let c = pc + ins.chars().count();
-            Change { sel: (c, c) }
-        });
+        self.apply(ctx, |t, s| edit::insert_block(t, s.0.max(s.1), &md, md.chars().count() + 1));
     }
 
     // ------------------------------------------------------------ editing helpers
@@ -1000,16 +1100,16 @@ impl EditorApp {
     }
 
     fn bold(&mut self, ctx: &egui::Context) {
-        self.apply(ctx, |t, s| edit::wrap(t, s, "**", "**", "bold text"));
+        self.apply(ctx, |t, s| edit::wrap(t, s, "**", "bold text"));
     }
     fn italic(&mut self, ctx: &egui::Context) {
-        self.apply(ctx, |t, s| edit::wrap(t, s, "*", "*", "italic text"));
+        self.apply(ctx, |t, s| edit::wrap(t, s, "*", "italic text"));
     }
     fn strike(&mut self, ctx: &egui::Context) {
-        self.apply(ctx, |t, s| edit::wrap(t, s, "~~", "~~", "struck text"));
+        self.apply(ctx, |t, s| edit::wrap(t, s, "~~", "struck text"));
     }
     fn code(&mut self, ctx: &egui::Context) {
-        self.apply(ctx, |t, s| edit::wrap(t, s, "`", "`", "code"));
+        self.apply(ctx, |t, s| edit::wrap(t, s, "`", "code"));
     }
     fn block(&mut self, ctx: &egui::Context, b: Block) {
         self.apply(ctx, |t, s| edit::set_block(t, s, b));
@@ -1021,19 +1121,26 @@ impl EditorApp {
         self.insert(ctx, "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|   |   |   |", 2);
     }
     fn add_column(&mut self, ctx: &egui::Context) {
-        let sel = self.selection(ctx);
-        if let Some(ch) = edit::table_add_column(&mut self.doc_mut().text, sel.1) {
-            self.set_cursor(ctx, ch.sel);
-        } else {
-            self.say(ctx, "Put the cursor in a table first");
-        }
+        self.change_table(ctx, edit::table_add_column, "Put the cursor in a table first");
     }
     fn add_row(&mut self, ctx: &egui::Context) {
+        self.change_table(ctx, edit::table_add_row, "Put the cursor in a table first");
+    }
+    fn delete_column(&mut self, ctx: &egui::Context) {
+        self.change_table(ctx, edit::table_delete_column, "Put the cursor in a table with more than one column first");
+    }
+    fn delete_row(&mut self, ctx: &egui::Context) {
+        self.change_table(ctx, edit::table_delete_row, "Put the cursor in a table row, below the header, first");
+    }
+    fn change_table(&mut self, ctx: &egui::Context, f: fn(&mut String, usize) -> Option<Change>, otherwise: &str) {
+        if self.mode == Mode::Reading {
+            self.mode = Mode::Live;
+        }
         let sel = self.selection(ctx);
-        if let Some(ch) = edit::table_enter(&mut self.doc_mut().text, sel.1) {
+        if let Some(ch) = f(&mut self.doc_mut().text, sel.1) {
             self.set_cursor(ctx, ch.sel);
         } else {
-            self.say(ctx, "Put the cursor in a table first");
+            self.say(ctx, otherwise);
         }
     }
 
@@ -1133,14 +1240,12 @@ impl EditorApp {
     }
 
     /// Formatting at the cursor, for lighting up toolbar buttons.
-    fn current_format(&self, ctx: &egui::Context) -> (markdown::Flags, Option<LineKind>, bool) {
+    fn current_format(&mut self, ctx: &egui::Context) -> (markdown::Flags, Option<LineKind>, bool) {
         let (_, c) = self.selection(ctx);
+        let facts = self.doc_mut().facts();
         let text = &self.doc().text;
-        let b = edit::byte_at(text, c);
-        let lines = markdown::lines(text);
-        let Some(l) = lines.iter().find(|l| b >= l.range.start && b <= l.range.end) else {
-            return (Default::default(), None, false);
-        };
+        let l = &facts.lines[facts.line_at(c)];
+        let b = l.range.start + edit::byte_at(&text[l.range.clone()], c - l.start_char);
         let raw = &text[l.range.clone()];
         let cs = l.content_start.min(raw.len());
         let off = (b - l.range.start).saturating_sub(cs);
@@ -1246,9 +1351,10 @@ impl EditorApp {
         }
 
         // Keys that behave like a word processor.
-        let doc = self.doc();
-        let id = doc.editor_id();
-        if self.mode == Mode::Reading || !ctx.memory(|m| m.has_focus(id)) {
+        let live = self.mode == Mode::Live;
+        self.doc_mut().check_cell(ctx);
+        let doc = &self.docs[self.active];
+        if self.mode == Mode::Reading || !(doc.cell.is_some() || ctx.memory(|m| m.has_focus(doc.editor_id()))) {
             return;
         }
         let sel = doc.selection(ctx);
@@ -1256,29 +1362,44 @@ impl EditorApp {
             return;
         }
         let c = sel.0;
-        let pressed = |k: Key, m: Modifiers| ctx.input(|i| i.key_pressed(k) && i.modifiers.matches_exact(m));
+        let keys = [
+            (Key::Enter, Modifiers::NONE),
+            (Key::Tab, Modifiers::NONE),
+            (Key::Tab, Modifiers::SHIFT),
+            (Key::Backspace, Modifiers::NONE),
+            (Key::Delete, Modifiers::NONE),
+            (Key::ArrowUp, Modifiers::NONE),
+            (Key::ArrowDown, Modifiers::NONE),
+            (Key::ArrowLeft, Modifiers::NONE),
+            (Key::ArrowRight, Modifiers::NONE),
+        ];
+        let Some((key, m)) = ctx.input(|i| keys.into_iter().find(|(k, m)| i.key_pressed(*k) && i.modifiers.matches_exact(*m))) else {
+            return;
+        };
         let mut t = doc.text.clone();
-        let mut done: Option<(Change, Key, Modifiers)> = None;
-        if pressed(Key::Enter, Modifiers::NONE) {
-            let r = edit::table_enter(&mut t, c)
-                .or_else(|| edit::block_start_enter(&mut t, c))
-                .or_else(|| edit::list_enter(&mut t, c));
-            done = r.map(|ch| (ch, Key::Enter, Modifiers::NONE));
-        } else if pressed(Key::Tab, Modifiers::NONE) {
-            let r = edit::table_tab(&mut t, c, false).or_else(|| edit::indent_line(&mut t, c, false));
-            done = r.map(|ch| (ch, Key::Tab, Modifiers::NONE));
-        } else if pressed(Key::Tab, Modifiers::SHIFT) {
-            let r = edit::table_tab(&mut t, c, true).or_else(|| edit::indent_line(&mut t, c, true));
-            done = r.map(|ch| (ch, Key::Tab, Modifiers::SHIFT));
-        } else if self.mode == Mode::Live && pressed(Key::Backspace, Modifiers::NONE) {
-            done = edit::smart_backspace(&mut t, c, &doc.mask).map(|ch| (ch, Key::Backspace, Modifiers::NONE));
-        } else if self.mode == Mode::Live && pressed(Key::Delete, Modifiers::NONE) {
-            done = edit::smart_delete(&mut t, c, &doc.mask).map(|ch| (ch, Key::Delete, Modifiers::NONE));
-        }
-        if let Some((ch, key, m)) = done {
+        let back = m == Modifiers::SHIFT;
+        let change = match (key, &doc.cell) {
+            (Key::Enter, _) => edit::table_enter(&mut t, c).or_else(|| edit::block_start_enter(&mut t, c)).or_else(|| edit::list_enter(&mut t, c)),
+            (Key::Tab, _) => edit::table_tab(&mut t, c, back).or_else(|| edit::indent_line(&mut t, c, back)),
+            (Key::Backspace | Key::Delete, Some(cell)) => edit::cell_delete(&mut t, c, cell.chars.clone(), &cell.mask, key == Key::Delete),
+            (Key::Backspace, None) if live => edit::smart_backspace(&mut t, c, doc.cache.mask(&doc.text)),
+            (Key::Delete, None) if live => edit::smart_delete(&mut t, c, doc.cache.mask(&doc.text)),
+            // Arrows leave a cell at its edges.
+            (Key::ArrowUp, Some(cell)) if cell.first_line => edit::table_vertical(&t, c, true),
+            (Key::ArrowDown, Some(cell)) if cell.last_line => edit::table_vertical(&t, c, false),
+            (Key::ArrowLeft, Some(cell)) if hidden_until(&cell.mask, cell.chars.len(), c - cell.chars.start, true) => {
+                edit::table_horizontal(&t, cell.chars.start, true)
+            }
+            (Key::ArrowRight, Some(cell)) if hidden_until(&cell.mask, cell.chars.len(), c - cell.chars.start, false) => {
+                edit::table_horizontal(&t, cell.chars.end, false)
+            }
+            _ => None,
+        };
+        if let Some(ch) = change {
             ctx.input_mut(|i| i.consume_key(m, key));
             let doc = self.doc_mut();
             doc.text = t;
+            doc.cell = None;
             doc.set_cursor(ctx, ch.sel);
         }
     }
@@ -1287,12 +1408,16 @@ impl EditorApp {
         if self.quiet { return; }
         let current = Settings {
             dark: self.dark,
-            table_layout: TableLayout::Fit,
             min_table_font: self.min_table_font.round().clamp(6.0, 14.0) as u8,
             max_table_lines_enabled: self.max_table_lines_enabled,
             max_table_lines: self.max_table_lines.clamp(1, 12) as u8,
             min_table_font_enabled: self.min_table_font_enabled,
             page_margins: self.page_margins,
+            face: self.face,
+            text_size: self.size.round().clamp(12.0, 26.0) as u8,
+            zoom: (self.page_zoom * 100.0).round().clamp(50.0, 200.0) as u16,
+            outline: self.show_outline,
+            line_numbers: self.show_line_numbers,
         };
         if current != self.saved_settings {
             settings::save(&current);
@@ -1397,6 +1522,8 @@ impl EditorApp {
             C::Table => self.insert_table(ctx),
             C::TableRow => self.add_row(ctx),
             C::TableColumn => self.add_column(ctx),
+            C::DeleteTableRow => self.delete_row(ctx),
+            C::DeleteTableColumn => self.delete_column(ctx),
             C::CodeBlock => self.insert(ctx, "```\n\n```", 4),
             C::Divider => self.insert(ctx, "---\n", 4),
             C::View(m) => self.mode = m,
@@ -1408,6 +1535,7 @@ impl EditorApp {
             C::MinTableFontEnabled => self.min_table_font_enabled = !self.min_table_font_enabled,
             C::MinTableFont(size) => self.min_table_font = size as f32,
             C::Font(f) => self.face = f,
+            C::Margins(m) => self.page_margins = m,
             C::Bigger => self.size = (self.size + 1.0).min(26.0),
             C::Smaller => self.size = (self.size - 1.0).max(12.0),
             C::NextTab => self.cycle_tab(ctx, false),
@@ -1555,6 +1683,12 @@ impl EditorApp {
                 if ui.button("Table: add column").clicked() {
                     self.add_column(&ctx);
                 }
+                if ui.button("Table: delete row").clicked() {
+                    self.delete_row(&ctx);
+                }
+                if ui.button("Table: delete column").clicked() {
+                    self.delete_column(&ctx);
+                }
                 ui.separator();
                 if ui.button("Code block").clicked() {
                     self.insert(&ctx, "```\n\n```", 4);
@@ -1580,7 +1714,7 @@ impl EditorApp {
                     ui.checkbox(&mut self.max_table_lines_enabled, "Max lines");
                     ui.add_enabled_ui(self.max_table_lines_enabled, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.small_button("?").clicked() {
+                            if ui.small_button("−").clicked() {
                                 self.max_table_lines = self.max_table_lines.saturating_sub(1).max(1);
                             }
                             ui.add_sized(
@@ -1610,124 +1744,158 @@ impl EditorApp {
         });
     }
 
+    /// One row of buttons. When the window is too narrow for it, the longer
+    /// labels go first, and then the row is cut in two.
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let room = ui.available_width();
+        let [full, short] = self.toolbar_widths;
+        if room < short {
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                let height = 26.0;
+                ui.allocate_ui_with_layout(Vec2::new(room, height), Layout::right_to_left(Align::Center), |ui| self.toolbar_view(ui));
+                ui.horizontal(|ui| self.toolbar_format(ui, true));
+            });
+            return;
+        }
+        let is_short = room < full;
+        ui.horizontal(|ui| {
+            let start = ui.cursor().min.x;
+            self.toolbar_format(ui, is_short);
+            let left = ui.cursor().min.x - start;
+            let right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.toolbar_view(ui);
+                ui.max_rect().right() - ui.cursor().max.x
+            });
+            let needed = left + right.inner + 8.0;
+            let known = &mut self.toolbar_widths[usize::from(is_short)];
+            if (*known - needed).abs() > 0.5 {
+                *known = needed;
+                if needed > room {
+                    ui.ctx().request_discard("the toolbar needs shorter labels");
+                }
+            }
+        });
+    }
+
+    /// The buttons on the left, with pictures only when `short`.
+    fn toolbar_format(&mut self, ui: &mut egui::Ui, short: bool) {
+        let ctx = ui.ctx().clone();
+        let (flags, kind, in_code) = if self.mode == Mode::Reading { (Default::default(), None, false) } else { self.current_format(&ctx) };
+        let btn = |ui: &mut egui::Ui, label: RichText, tip: &str, on: bool| -> bool {
+            ui.add(egui::Button::new(label).selected(on).min_size(Vec2::new(30.0, 26.0)))
+                .on_hover_text(tip)
+                .clicked()
+        };
+        let (can_undo, can_redo) = (self.doc().history.can_undo(), self.doc().history.can_redo());
+        let size = Vec2::new(30.0, 26.0);
+        if ui.add_enabled(can_undo, egui::Button::new(RichText::new("⟲").size(16.0)).min_size(size)).on_hover_text("Undo  (Ctrl/⌘ Z)").clicked() {
+            self.undo(&ctx, false);
+        }
+        if ui.add_enabled(can_redo, egui::Button::new(RichText::new("⟳").size(16.0)).min_size(size)).on_hover_text("Redo  (Ctrl/⌘ Y)").clicked() {
+            self.undo(&ctx, true);
+        }
+        ui.separator();
+        for (n, label) in [(1u8, "H1"), (2, "H2"), (3, "H3")] {
+            if btn(ui, RichText::new(label).strong(), &format!("Heading {n}  (Ctrl/⌘ {n})"), kind == Some(LineKind::Heading(n))) {
+                self.block(&ctx, Block::Heading(n));
+            }
+        }
+        if btn(ui, RichText::new("¶"), "Normal text  (Ctrl/⌘ 0)", kind == Some(LineKind::Paragraph)) {
+            self.block(&ctx, Block::Paragraph);
+        }
+        ui.separator();
+        if btn(ui, RichText::new("B").strong().size(15.0), "Bold  (Ctrl/⌘ B)", flags.bold) {
+            self.bold(&ctx);
+        }
+        if btn(ui, RichText::new("I").italics().size(15.0), "Italic  (Ctrl/⌘ I)", flags.italic) {
+            self.italic(&ctx);
+        }
+        if btn(ui, RichText::new("S").strikethrough().size(15.0), "Strikethrough  (Ctrl/⌘ Shift X)", flags.strike) {
+            self.strike(&ctx);
+        }
+        if btn(ui, RichText::new("</>").monospace(), "Inline code  (Ctrl/⌘ E)", in_code) {
+            self.code(&ctx);
+        }
+        if btn(ui, RichText::new("🔗"), "Add or edit link  (Ctrl/⌘ K)", flags.link) {
+            self.open_link_dialog(&ctx);
+        }
+        ui.separator();
+        if btn(ui, RichText::new(if short { "•" } else { "• List" }), "Bulleted list  (Tab nests)", kind == Some(LineKind::Bullet)) {
+            self.block(&ctx, Block::Bullet);
+        }
+        if btn(ui, RichText::new(if short { "1." } else { "1. List" }), "Numbered list", kind == Some(LineKind::Ordered)) {
+            self.block(&ctx, Block::Numbered);
+        }
+        if btn(ui, RichText::new(if short { "☑" } else { "☑ To-do" }), "To-do list", matches!(kind, Some(LineKind::Task(_)))) {
+            self.block(&ctx, Block::Task);
+        }
+        if btn(ui, RichText::new(if short { "“" } else { "“ Quote" }), "Quote", kind == Some(LineKind::Quote)) {
+            self.block(&ctx, Block::Quote);
+        }
+        ui.separator();
+        if btn(ui, RichText::new(if short { "▦" } else { "▦ Table" }), "Insert a table (Tab moves between cells, Enter adds a row)", kind == Some(LineKind::Table)) {
+            self.insert_table(&ctx);
+        }
+        if btn(ui, RichText::new(if short { "🖼" } else { "🖼 Picture" }), "Insert a picture", false) {
+            self.insert_picture(&ctx);
+        }
+        if btn(ui, RichText::new("{ }").monospace(), "Code block", matches!(kind, Some(LineKind::Code))) {
+            self.insert(&ctx, "```\n\n```", 4);
+        }
+        if btn(ui, RichText::new("―"), "Divider line", false) {
+            self.insert(&ctx, "---\n", 4);
+        }
+    }
+
+    /// Zoom, theme, PDF and view, from the right edge.
+    fn toolbar_view(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let p = self.palette();
-        let (flags, kind, in_code) = if self.mode == Mode::Reading { (Default::default(), None, false) } else { self.current_format(&ctx) };
-        ui.horizontal(|ui| {
-            let btn = |ui: &mut egui::Ui, label: RichText, tip: &str, on: bool| -> bool {
-                ui.add(egui::Button::new(label).selected(on).min_size(Vec2::new(30.0, 26.0)))
-                    .on_hover_text(tip)
-                    .clicked()
-            };
-            let (can_undo, can_redo) = (self.doc().history.can_undo(), self.doc().history.can_redo());
-            let size = Vec2::new(30.0, 26.0);
-            if ui.add_enabled(can_undo, egui::Button::new(RichText::new("⟲").size(16.0)).min_size(size)).on_hover_text("Undo  (Ctrl/⌘ Z)").clicked() {
-                self.undo(&ctx, false);
-            }
-            if ui.add_enabled(can_redo, egui::Button::new(RichText::new("⟳").size(16.0)).min_size(size)).on_hover_text("Redo  (Ctrl/⌘ Y)").clicked() {
-                self.undo(&ctx, true);
-            }
-            ui.separator();
-            for (n, label) in [(1u8, "H1"), (2, "H2"), (3, "H3")] {
-                if btn(ui, RichText::new(label).strong(), &format!("Heading {n}  (Ctrl/⌘ {n})"), kind == Some(LineKind::Heading(n))) {
-                    self.block(&ctx, Block::Heading(n));
+        let dark_label = if self.dark { "☀" } else { "🌙" };
+        if ui.add(egui::Button::new(dark_label).min_size(Vec2::new(30.0, 26.0))).on_hover_text("Light / dark theme").clicked() {
+            self.dark = !self.dark;
+        }
+        if ui.add(egui::Button::new("-").min_size(Vec2::new(26.0, 26.0)))
+            .on_hover_text("Zoom out (Ctrl + mouse wheel down)").clicked()
+        {
+            self.page_zoom = (self.page_zoom - 0.1).max(0.5);
+        }
+        ui.label(RichText::new(format!("{}%", (self.page_zoom * 100.0).round() as u32)).size(12.0));
+        if ui.add(egui::Button::new("+").min_size(Vec2::new(26.0, 26.0)))
+            .on_hover_text("Zoom in (Ctrl + mouse wheel up)").clicked()
+        {
+            self.page_zoom = (self.page_zoom + 0.1).min(2.0);
+        }
+        if ui.add(egui::Button::new("PDF").min_size(Vec2::new(30.0, 26.0)))
+            .on_hover_text("Export as PDF  (Ctrl/Command P)")
+            .clicked()
+        {
+            self.export_pdf(&ctx, None);
+        }
+        ui.add_space(6.0);
+        Frame::new()
+            .fill(if self.dark { Color32::from_rgb(0x2A, 0x2E, 0x37) } else { Color32::from_rgb(0xE8, 0xEB, 0xF0) })
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::same(2))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (m, label, tip) in [
+                    (Mode::Reading, "Reading", "Finished page, no editing"),
+                    (Mode::Source, "Markdown", "Every Markdown symbol visible and editable"),
+                    (Mode::Live, "Visual", "What you see is what you get"),
+                ] {
+                    let on = self.mode == m;
+                    let text = if on { RichText::new(label).color(Color32::WHITE).strong() } else { RichText::new(label) };
+                    let b = egui::Button::new(text)
+                        .fill(if on { p.accent } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(70.0, 22.0));
+                    if ui.add(b).on_hover_text(tip).clicked() {
+                        self.mode = m;
+                    }
                 }
-            }
-            if btn(ui, RichText::new("¶"), "Normal text  (Ctrl/⌘ 0)", kind == Some(LineKind::Paragraph)) {
-                self.block(&ctx, Block::Paragraph);
-            }
-            ui.separator();
-            if btn(ui, RichText::new("B").strong().size(15.0), "Bold  (Ctrl/⌘ B)", flags.bold) {
-                self.bold(&ctx);
-            }
-            if btn(ui, RichText::new("I").italics().size(15.0), "Italic  (Ctrl/⌘ I)", flags.italic) {
-                self.italic(&ctx);
-            }
-            if btn(ui, RichText::new("S").strikethrough().size(15.0), "Strikethrough  (Ctrl/⌘ Shift X)", flags.strike) {
-                self.strike(&ctx);
-            }
-            if btn(ui, RichText::new("</>").monospace(), "Inline code  (Ctrl/⌘ E)", in_code) {
-                self.code(&ctx);
-            }
-            if btn(ui, RichText::new("🔗"), "Add or edit link  (Ctrl/⌘ K)", flags.link) {
-                self.open_link_dialog(&ctx);
-            }
-            ui.separator();
-            if btn(ui, RichText::new("• List"), "Bulleted list  (Tab nests)", kind == Some(LineKind::Bullet)) {
-                self.block(&ctx, Block::Bullet);
-            }
-            if btn(ui, RichText::new("1. List"), "Numbered list", kind == Some(LineKind::Ordered)) {
-                self.block(&ctx, Block::Numbered);
-            }
-            if btn(ui, RichText::new("☑ To-do"), "To-do list", matches!(kind, Some(LineKind::Task(_)))) {
-                self.block(&ctx, Block::Task);
-            }
-            if btn(ui, RichText::new("“ Quote"), "Quote", kind == Some(LineKind::Quote)) {
-                self.block(&ctx, Block::Quote);
-            }
-            ui.separator();
-            if btn(ui, RichText::new("▦ Table"), "Insert a table (Tab moves between cells, Enter adds a row)", kind == Some(LineKind::Table)) {
-                self.insert_table(&ctx);
-            }
-            if btn(ui, RichText::new("🖼 Picture"), "Insert a picture", false) {
-                self.insert_picture(&ctx);
-            }
-            if btn(ui, RichText::new("{ }").monospace(), "Code block", matches!(kind, Some(LineKind::Code))) {
-                self.insert(&ctx, "```\n\n```", 4);
-            }
-            if btn(ui, RichText::new("―"), "Divider line", false) {
-                self.insert(&ctx, "---\n", 4);
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let dark_label = if self.dark { "☀" } else { "🌙" };
-                if ui.add(egui::Button::new(dark_label).min_size(Vec2::new(30.0, 26.0))).on_hover_text("Light / dark theme").clicked() {
-                    self.dark = !self.dark;
-                }
-                if ui.add(egui::Button::new("-").min_size(Vec2::new(26.0, 26.0)))
-                    .on_hover_text("Zoom out (Ctrl + mouse wheel down)").clicked()
-                {
-                    self.page_zoom = (self.page_zoom - 0.1).max(0.5);
-                }
-                ui.label(RichText::new(format!("{}%", (self.page_zoom * 100.0).round() as u32)).size(12.0));
-                if ui.add(egui::Button::new("+").min_size(Vec2::new(26.0, 26.0)))
-                    .on_hover_text("Zoom in (Ctrl + mouse wheel up)").clicked()
-                {
-                    self.page_zoom = (self.page_zoom + 0.1).min(2.0);
-                }
-                if ui.add(egui::Button::new("PDF").min_size(Vec2::new(30.0, 26.0)))
-                    .on_hover_text("Export as PDF  (Ctrl/Command P)")
-                    .clicked()
-                {
-                    self.export_pdf(&ctx, None);
-                }
-                ui.add_space(6.0);
-                Frame::new()
-                    .fill(if self.dark { Color32::from_rgb(0x2A, 0x2E, 0x37) } else { Color32::from_rgb(0xE8, 0xEB, 0xF0) })
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::same(2))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for (m, label, tip) in [
-                            (Mode::Reading, "Reading", "Finished page, no editing"),
-                            (Mode::Source, "Markdown", "Every Markdown symbol visible and editable"),
-                            (Mode::Live, "Visual", "What you see is what you get"),
-                        ] {
-                            let on = self.mode == m;
-                            let text = if on { RichText::new(label).color(Color32::WHITE).strong() } else { RichText::new(label) };
-                            let b = egui::Button::new(text)
-                                .fill(if on { p.accent } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(5))
-                                .min_size(Vec2::new(70.0, 22.0));
-                            if ui.add(b).on_hover_text(tip).clicked() {
-                                self.mode = m;
-                            }
-                        }
-                    });
             });
-        });
     }
 
     fn outline(&mut self, ui: &mut egui::Ui) {
@@ -1736,15 +1904,18 @@ impl EditorApp {
         ui.add_space(10.0);
         ui.label(RichText::new("OUTLINE").size(11.0).color(p.muted).strong());
         ui.add_space(4.0);
-        let heads = markdown::outline(&self.doc().text);
+        let facts = self.doc_mut().facts();
+        let heads = &facts.outline;
         let cursor = self.selection(&ctx).1;
-        let current = heads.iter().rposition(|h| h.2 <= cursor);
-        egui::ScrollArea::vertical().id_salt(("outline", self.doc().id)).auto_shrink([false, false]).show(ui, |ui| {
+        let current = heads.partition_point(|h| h.2 <= cursor).checked_sub(1);
+        let row = ui.text_style_height(&egui::TextStyle::Button).max(ui.spacing().interact_size.y);
+        egui::ScrollArea::vertical().id_salt(("outline", self.doc().id)).auto_shrink([false, false]).show_rows(ui, row, heads.len().max(1), |ui, shown| {
             if heads.is_empty() {
                 ui.label(RichText::new("Headings you write will appear here.").color(p.muted).italics());
             }
-            for (i, (level, title, at)) in heads.iter().enumerate() {
+            for (i, (level, title, at)) in heads.iter().enumerate().skip(shown.start).take(shown.len()) {
                 ui.horizontal(|ui| {
+                    ui.set_height(row);
                     ui.add_space(((*level as f32) - 1.0) * 12.0);
                     let mut t = RichText::new(title.as_str()).size(if *level == 1 { 14.0 } else { 13.0 });
                     t = if Some(i) == current { t.color(p.accent).strong() } else { t.color(p.text) };
@@ -1766,8 +1937,9 @@ impl EditorApp {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let p = self.palette();
+        let facts = self.doc_mut().facts();
+        let st = &facts.stats;
         let doc = self.doc();
-        let st = markdown::stats(&doc.text);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             let small = |s: String| RichText::new(s).size(12.0).color(p.muted);
@@ -1828,329 +2000,384 @@ impl EditorApp {
         let p = look.palette;
         let mode = self.mode;
         let show_line_numbers = self.show_line_numbers;
-        let table_layout = self.table_layout;
-        let min_table_font = self.min_table_font;
-        let search = (self.find.open && !self.find.query.is_empty()).then(|| (self.find.query.clone(), self.find.opts));
-        let anchor = self.find_anchor(&ctx);
-        let page_margins = self.page_margins;
+        let search = (self.find.open && !self.find.query.is_empty()).then(|| (self.matches(), self.find_anchor(&ctx)));
+        let (margin_x, margin_top, margin_bottom) = match self.page_margins {
+            PageMargins::Reduced => (14.0, 20.0, 28.0),
+            PageMargins::Normal => (32.0, 44.0, 52.0),
+            PageMargins::Large => (56.0, 64.0, 76.0),
+        };
+        let table_options = TableOptions {
+            max_lines: self.max_table_lines_enabled.then_some(self.max_table_lines),
+            min_font: self.min_table_font_enabled.then_some(self.min_table_font * zoom),
+            force_fit: false,
+        };
         let doc = &mut self.docs[self.active];
         let id = doc.editor_id();
         doc.ensure_pictures(&ctx);
-        let sizes = doc.picture_sizes();
-        let measure = |job: LayoutJob| ctx.fonts_mut(|f| f.layout_job(job)).size().x;
-        let env = Env { measure: &measure, images: &sizes };
-        let prev_cursor = doc.selection(&ctx).1;
-        let text_before = doc.text.len();
+        let line_count = doc.facts().lines.len();
 
         let viewport_h = ui.available_height();
-        let viewport_w = ui.available_width();
+        let avail = ui.available_width();
+        // At 100%, let the page use the full available editor width.
+        // The user-controlled margins affect only the content inset.
+        let page_w = (avail - 24.0).max(320.0) * zoom;
+        let pad_x = margin_x * zoom;
+        let content_w = (page_w - 2.0 * pad_x).max(120.0 * zoom);
+        let line_number_width = if mode == Mode::Reading || !show_line_numbers {
+            0.0
+        } else {
+            line_count.to_string().len() as f32 * look.size * 0.62 + 20.0 * zoom
+        };
+        let setup = Setup {
+            look,
+            mode,
+            wrap: (content_w - line_number_width).max(120.0 * zoom),
+            tables: table_options,
+            images: doc.picture_sizes(),
+        };
+
+        // The layouter below needs these while the text box borrows the text.
+        let mut text = std::mem::take(&mut doc.text);
+        let mut cache = std::mem::take(&mut doc.cache);
+        let before = cache.sheet(&ctx, &text, &setup);
+        if mode != Mode::Reading {
+            doc.check_cell(&ctx);
+            // A command may have put the cursor in a table just now.
+            doc.enter_cell(&ctx, &text, &before, false);
+        }
+        let prev_cursor = load_selection(&ctx, id).map_or(0, |s| s.1);
+        let text_before = text.len();
+        let render_content_w = content_w.max(before.width + line_number_width);
+        let mut edited = false;
+
         // Each tab keeps its own scroll position.
         let mut area = egui::ScrollArea::both().id_salt(("page-scroll", doc.id)).auto_shrink([false, false]);
         if std::mem::take(&mut doc.scroll_top) {
             area = area.vertical_scroll_offset(0.0);
         }
         area.show(ui, |ui| {
-                let avail = viewport_w;
-                // At 100%, let the page use the full available editor width.
-                // The user-controlled margins affect only the content inset.
-                let page_w = (avail - 24.0).max(320.0) * zoom;
-                let (margin_x, margin_top, margin_bottom) = match page_margins {
-                    PageMargins::Reduced => (14.0, 20.0, 28.0),
-                    PageMargins::Normal => (32.0, 44.0, 52.0),
-                    PageMargins::Large => (56.0, 64.0, 76.0),
-                };
-                let pad_x = margin_x * zoom;
-                let pad_top = margin_top * zoom;
-                let pad_bottom = margin_bottom * zoom;
-                let content_w = (page_w - 2.0 * pad_x).max(120.0 * zoom);
-                let line_number_width = if mode == Mode::Reading || !show_line_numbers {
-                    0.0
-                } else {
-                    let digits = doc.text.split('\n').count().to_string().len();
-                    digits as f32 * look.size * 0.62 + 20.0 * zoom
-                };
-                let editor_wrap_width = (content_w - line_number_width).max(120.0 * zoom);
-                let measure_cell = |value: &str, font: f32| {
-                    let mut job = LayoutJob::default();
-                    job.append(value, 0.0, egui::TextFormat::simple(FontId::new(font, fonts::family(look.face, false, false)), p.text));
-                    ctx.fonts_mut(|f| f.layout_job(job)).size().x
-                };
-                let table_options = table::TableOptions {
-                    max_lines: self.max_table_lines_enabled.then_some(self.max_table_lines),
-                    min_font: self.min_table_font_enabled.then_some(self.min_table_font),
-                };
-                let table_blocks = if mode == Mode::Source {
-                    Arc::new(Vec::new())
-                } else {
-                    doc.table_blocks(
-                        mode,
-                        editor_wrap_width,
-                        zoom,
-                        look.size,
-                        (look.size * 1.55).round(),
-                        look.face,
-                        table_options,
-                        &measure_cell,
-                    )
-                };
-                let table_w = if mode == Mode::Source { style::table_width(&doc.text, &look, mode, &env, editor_wrap_width, table_layout, min_table_font) } else { table_blocks.iter().filter(|b| b.horizontal_overflow).map(|b| b.column_widths.iter().sum::<f32>() + 12.0 * b.column_widths.len().saturating_sub(1) as f32).fold(0.0, f32::max) };
-                let render_content_w = content_w.max(table_w + line_number_width);
-                let render_page_w = render_content_w + 2.0 * pad_x as f32;
-                let side = ((avail - render_page_w) / 2.0).max(0.0);
-                ui.add_space(24.0 * zoom);
-                ui.horizontal(|ui| {
-                    ui.add_space(side);
-                    Frame::new()
-                        .fill(p.page_bg)
-                        .stroke(Stroke::new(1.0 * zoom, p.page_border))
-                        .corner_radius(CornerRadius::same((10.0 * zoom).round() as u8))
-                        .shadow(Shadow {
-                            offset: [0, (4.0 * zoom).round() as i8],
-                            blur: (18.0 * zoom).round() as u8,
-                            spread: 0,
-                            color: Color32::from_black_alpha(if p.dark { 60 } else { 18 }),
-                        })
-                        .inner_margin(Margin {
-                            left: pad_x.round() as i8,
-                            right: pad_x.round() as i8,
-                            top: pad_top.round() as i8,
-                            bottom: pad_bottom.round() as i8,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(render_content_w);
-                            ui.set_min_height((viewport_h - 24.0 - margin_top - margin_bottom - 8.0).max(200.0) * zoom);
-                            let back_slot = ui.painter().add(Shape::Noop);
-                            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-                                let mut job = style::layout(buf.as_str(), &look, mode, editor_wrap_width, table_layout, min_table_font, &env);
-                                if mode != Mode::Source { table::hide_table_text(&mut job, &table_blocks); }
-                                job.wrap.max_width = render_content_w;
-                                ui.ctx().fonts_mut(|f| f.layout_job(job))
-                            };
-                            let hint = RichText::new("Start writing…").color(p.muted).size(look.size);
-                            let editor_width = (render_content_w - line_number_width).max(120.0);
-                            // A horizontal layout defaults to vertical centering. Since the page
-                            // fills at least the viewport height, that centers short documents
-                            // halfway down the page. Min alignment keeps the editor at the top.
-                            let output = ui
-                                .with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                                    if line_number_width > 0.0 {
-                                        ui.add_space(line_number_width);
+            let render_page_w = render_content_w + 2.0 * pad_x;
+            let side = ((avail - render_page_w) / 2.0).max(0.0);
+            ui.add_space(24.0 * zoom);
+            ui.horizontal(|ui| {
+                ui.add_space(side);
+                Frame::new()
+                    .fill(p.page_bg)
+                    .stroke(Stroke::new(1.0 * zoom, p.page_border))
+                    .corner_radius(CornerRadius::same((10.0 * zoom).round() as u8))
+                    .shadow(Shadow {
+                        offset: [0, (4.0 * zoom).round() as i8],
+                        blur: (18.0 * zoom).round() as u8,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if p.dark { 60 } else { 18 }),
+                    })
+                    .inner_margin(Margin {
+                        left: pad_x.round() as i8,
+                        right: pad_x.round() as i8,
+                        top: (margin_top * zoom).round() as i8,
+                        bottom: (margin_bottom * zoom).round() as i8,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(render_content_w);
+                        ui.set_min_height((viewport_h - 24.0 - margin_top - margin_bottom - 8.0).max(200.0) * zoom);
+                        let back_slot = ui.painter().add(Shape::Noop);
+                        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                            Arc::clone(&cache.sheet(ui.ctx(), buf.as_str(), &setup).galley)
+                        };
+                        let hint = RichText::new("Start writing…").color(p.muted).size(look.size);
+                        let editor_width = (render_content_w - line_number_width).max(120.0);
+                        // A horizontal layout defaults to vertical centering. Since the page
+                        // fills at least the viewport height, that centers short documents
+                        // halfway down the page. Min alignment keeps the editor at the top.
+                        let output = ui
+                            .with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                                if line_number_width > 0.0 {
+                                    ui.add_space(line_number_width);
+                                }
+                                TextEdit::multiline(&mut text)
+                                    .id(id)
+                                    .frame(Frame::NONE)
+                                    .hint_text(hint)
+                                    .desired_width(editor_width)
+                                    .desired_rows(1)
+                                    .lock_focus(true)
+                                    .interactive(mode != Mode::Reading)
+                                    .layouter(&mut layouter)
+                                    .show(ui)
+                            })
+                            .inner;
+
+                        // From here on, everything matches the text as it is now,
+                        // including what was just typed.
+                        let sheet = cache.sheet(&ctx, &text, &setup);
+                        let lines = &sheet.facts.lines;
+                        let origin = output.galley_pos.to_vec2();
+                        let char_rect = |c: usize| sheet.rows.at(&sheet.galley, c).translate(origin);
+                        let clip = ui.clip_rect();
+                        let shown = sheet.chars_between(clip.min.y - origin.y, clip.max.y - origin.y);
+
+                        if line_number_width > 0.0 {
+                            let from = lines.partition_point(|l| l.start_char + l.char_len < shown.start);
+                            let to = lines.partition_point(|l| l.start_char < shown.end);
+                            for (index, line) in lines.iter().enumerate().take(to).skip(from) {
+                                if mode != Mode::Source && line.kind == LineKind::Table && markdown::is_table_divider(&text[line.range.clone()]) {
+                                    continue;
+                                }
+                                // At the height of the line's middle, not of its top edge.
+                                ui.painter().text(
+                                    Pos2::new(origin.x - 8.0, char_rect(line.start_char).center().y),
+                                    Align2::RIGHT_CENTER,
+                                    (index + 1).to_string(),
+                                    FontId::monospace((look.size * 0.72).round()),
+                                    p.muted,
+                                );
+                            }
+                        }
+
+                        let to_shape = |d: &Deco| -> Shape {
+                            match d.moved(origin) {
+                                Deco::Rect { rect, radius, fill } => Shape::rect_filled(rect, CornerRadius::same(radius as u8), fill),
+                                Deco::RectStroke { rect, radius, width, color } => {
+                                    Shape::rect_stroke(rect, CornerRadius::same(radius as u8), Stroke::new(width, color), egui::StrokeKind::Inside)
+                                }
+                                Deco::Line { points, width, color } => Shape::line(points, Stroke::new(width, color)),
+                                Deco::Circle { center, radius, fill, stroke } => {
+                                    let mut v = Vec::new();
+                                    if let Some(f) = fill {
+                                        v.push(Shape::circle_filled(center, radius, f));
                                     }
-                                    TextEdit::multiline(&mut doc.text)
-                                        .id(id)
-                                        .frame(Frame::NONE)
-                                        .hint_text(hint)
-                                        .desired_width(editor_width)
-                                        .desired_rows(1)
-                                        .lock_focus(true)
-                                        .interactive(mode != Mode::Reading)
-                                        .layouter(&mut layouter)
-                                        .show(ui)
-                                })
-                                .inner;
+                                    if let Some((w, c)) = stroke {
+                                        v.push(Shape::circle_stroke(center, radius, Stroke::new(w, c)));
+                                    }
+                                    Shape::Vec(v)
+                                }
+                                Deco::Image { rect, url } => match doc.pictures.get(&url) {
+                                    Some(Picture::Loaded { tex, .. }) => {
+                                        Shape::image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE)
+                                    }
+                                    _ => Shape::Noop,
+                                },
+                            }
+                        };
+                        let in_view = |d: &&Deco| d.bounds().expand(2.0).translate(origin).intersects(clip);
+                        let mut back: Vec<Shape> = sheet.decos.back.iter().filter(in_view).map(to_shape).collect();
+                        let mut front: Vec<Shape> = sheet.decos.front.iter().filter(in_view).map(to_shape).collect();
 
-                            doc.mask = if mode == Mode::Live { style::hidden_mask(&output.galley.job) } else { Vec::new() };
+                        // Search matches behind the text. The current one is
+                        // also the selection, so it gets an outline on top.
+                        let mut ring = Vec::new();
+                        let match_fill = Color32::from_rgba_unmultiplied(255, 205, 0, if p.dark { 60 } else { 90 });
+                        let match_edge = Stroke::new(1.5, Color32::from_rgb(0xF0, 0x8C, 0x00));
+                        let mut mark = |m: (usize, usize), current: (usize, usize), r: Rect, back: &mut Vec<Shape>| {
+                            if m == current {
+                                ring.push(Shape::rect_stroke(r.expand(1.0), CornerRadius::same(3), match_edge, egui::StrokeKind::Outside));
+                            } else {
+                                back.push(Shape::rect_filled(r, CornerRadius::same(2), match_fill));
+                            }
+                        };
+                        let matches_in = |ms: &[(usize, usize)], chars: Range<usize>| {
+                            ms.partition_point(|m| m.1 <= chars.start)..ms.partition_point(|m| m.0 < chars.end)
+                        };
+                        if let Some((ms, current)) = &search {
+                            for m in &ms[matches_in(ms, shown.clone())] {
+                                if mode != Mode::Source && lines[sheet.facts.line_at(m.0)].kind == LineKind::Table {
+                                    continue; // Marked in its cell, below.
+                                }
+                                for r in match_rects(*m, char_rect) {
+                                    mark(*m, *current, r, &mut back);
+                                }
+                            }
+                        }
 
-                            let lines = markdown::lines(&doc.text);
-                            if line_number_width > 0.0 {
-                                let x = output.galley_pos.x - 8.0;
-                                for (index, line) in lines.iter().enumerate() {
-                                    if mode != Mode::Source && line.kind == markdown::LineKind::Table && markdown::is_table_divider(&doc.text[line.range.clone()]) { continue; }
-                                    let pos = output
-                                        .galley
-                                        .pos_from_cursor(CCursor::new(line.start_char))
-                                        .translate(output.galley_pos.to_vec2());
-                                    // Use the visual line's vertical centre, not its top edge.
-                                    // Table rows have their own computed height, while headings
-                                    // expose a taller cursor rectangle through the galley.
-                                    let center_y = if mode != Mode::Source && line.kind == markdown::LineKind::Table {
-                                        table_blocks
-                                            .iter()
-                                            .flat_map(|block| block.rows.iter())
-                                            .find(|row| row.start_char == line.start_char)
-                                            .map(|row| pos.min.y + row.geometry.height * 0.5)
-                                            .unwrap_or((pos.min.y + pos.max.y) * 0.5)
-                                    } else {
-                                        (pos.min.y + pos.max.y) * 0.5
+                        // Where a click goes that opens a link: Ctrl/⌘-click,
+                        // or any click while reading.
+                        let (click, command) =
+                            ctx.input(|i| (if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None }, i.modifiers.command));
+                        let click = click.filter(|pos| clip.contains(*pos) && ui.ctx().layer_id_at(*pos) == Some(ui.layer_id()));
+                        let link_click = click.filter(|_| command || mode == Mode::Reading);
+                        let mut open_url = None;
+
+                        // The cells of the tables on screen, and the one with
+                        // the keyboard wherever it is.
+                        let page_selection = if output.response.has_focus() { load_selection(&ctx, id) } else { None };
+                        let mut active = None;
+                        let mut cell_edit = None;
+                        for (bi, (block, spans)) in sheet.tables.iter().zip(&sheet.decos.tables).enumerate() {
+                            let g = &block.geometry;
+                            let cell_look = Look { size: g.font, ..look };
+                            for (ri, (row, (top, bottom))) in g.rows.iter().zip(spans).enumerate() {
+                                let y = egui::Rangef::new(top + origin.y, bottom + origin.y);
+                                let on_screen = y.intersects(clip.y_range());
+                                if on_screen {
+                                    if let Some((a, b)) = page_selection.filter(|s| s.0 != s.1) {
+                                        let line = &lines[block.first_line + row.line];
+                                        if a.min(b) <= line.start_char && a.max(b) >= line.start_char + line.char_len {
+                                            let rect = Rect::from_x_y_ranges(origin.x..=origin.x + g.width, y);
+                                            front.push(Shape::rect_filled(rect, CornerRadius::ZERO, p.selection));
+                                        }
+                                    }
+                                }
+                                for (k, (cell, left)) in row.cells.iter().zip(g.lefts()).enumerate() {
+                                    let cell_id = cell_id(doc.id, bi, ri, k);
+                                    if !on_screen && !ctx.memory(|m| m.has_focus(cell_id)) {
+                                        continue;
+                                    }
+                                    let chars = block.cell_chars(cell);
+                                    let bytes = block.cell_bytes(cell);
+                                    let shown_text = &text[bytes.clone()];
+                                    let (width, align) = (g.columns[k] - 2.0 * g.pad_x, g.aligns[k]);
+                                    let rect = Rect::from_x_y_ranges(origin.x + left..=origin.x + left + g.columns[k], y);
+                                    let lay = |s: &str| {
+                                        let job = style::cell_job(s, &cell_look, width, row.header, align);
+                                        ctx.fonts_mut(|f| f.layout_job(job))
                                     };
-                                    ui.painter().text(
-                                        Pos2::new(x, center_y),
-                                        Align2::RIGHT_CENTER,
-                                        (index + 1).to_string(),
-                                        FontId::monospace((look.size * 0.72).round()),
-                                        p.muted,
+                                    let galley = lay(shown_text);
+                                    let galley_pos = Pos2::new(
+                                        rect.min.x + g.pad_x + width * align.to_factor(),
+                                        rect.center().y - galley.size().y / 2.0,
                                     );
-                                }
-                            }
-                            let decos = style::decorations(
-                                &doc.text,
-                                &lines,
-                                &output.galley,
-                                output.galley_pos,
-                                render_content_w,
-                                &look,
-                                mode,
-                                &sizes,
-                                false,
-                            );
-                            let to_shape = |d: &Deco| -> Shape {
-                                match d {
-                                    Deco::Rect { rect, radius, fill } => Shape::rect_filled(*rect, CornerRadius::same(*radius as u8), *fill),
-                                    Deco::RectStroke { rect, radius, width, color } => Shape::rect_stroke(
-                                        *rect,
-                                        CornerRadius::same(*radius as u8),
-                                        Stroke::new(*width, *color),
-                                        egui::StrokeKind::Inside,
-                                    ),
-                                    Deco::Line { points, width, color } => Shape::line(points.clone(), Stroke::new(*width, *color)),
-                                    Deco::Circle { center, radius, fill, stroke } => {
-                                        let mut v = Vec::new();
-                                        if let Some(f) = fill {
-                                            v.push(Shape::circle_filled(*center, *radius, *f));
-                                        }
-                                        if let Some((w, c)) = stroke {
-                                            v.push(Shape::circle_stroke(*center, *radius, Stroke::new(*w, *c)));
-                                        }
-                                        Shape::Vec(v)
-                                    }
-                                    Deco::Image { rect, url } => match doc.pictures.get(url) {
-                                        Some(Picture::Loaded { tex, .. }) => Shape::image(
-                                            tex.id(),
-                                            *rect,
-                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                            Color32::WHITE,
-                                        ),
-                                        _ => Shape::Noop,
-                                    },
-                                }
-                            };
-                            let mut back: Vec<Shape> = decos.back.iter().map(to_shape).collect();
-                            // Search matches behind the text. The current one is
-                            // also the selection, so it gets an outline on top.
-                            let mut ring = Vec::new();
-                            if let Some((query, opts)) = &search {
-                                let sel = anchor;
-                                let fill = Color32::from_rgba_unmultiplied(255, 205, 0, if p.dark { 60 } else { 90 });
-                                let edge = Stroke::new(1.5, Color32::from_rgb(0xF0, 0x8C, 0x00));
-                                for m in find::find_all(&doc.text, query, *opts).into_iter().take(5000) {
-                                    for r in match_rects(&output.galley, output.galley_pos, m) {
-                                        if m == sel {
-                                            ring.push(Shape::rect_stroke(r.expand(1.0), CornerRadius::same(3), edge, egui::StrokeKind::Outside));
-                                        } else {
-                                            back.push(Shape::rect_filled(r, CornerRadius::same(2), fill));
-                                        }
-                                    }
-                                }
-                            }
-                            ui.painter().set(back_slot, Shape::Vec(back));
-                            ui.painter().add(Shape::Vec(ring));
-                            for d in &decos.front {
-                                ui.painter().add(to_shape(d));
-                            }
-                            let mut pending_table_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-                            for (block_index, block) in table_blocks.iter().enumerate() {
-                                let mut cell_look = look;
-                                cell_look.size = block.font_size;
-                                for (row_index, row) in block.rows.iter().enumerate() {
-                                    let row_pos = output.galley.pos_from_cursor(CCursor::new(row.start_char)).translate(output.galley_pos.to_vec2());
-                                    let mut x = output.galley_pos.x;
-                                    for (cell_index, range) in row.cells.iter().enumerate() {
-                                        let width = block.column_widths.get(cell_index).copied().unwrap_or(block.font_size * 4.0).max(24.0);
-                                        let original = doc.text[range.clone()].to_owned();
-                                        let visible_value = original.trim_start_matches(char::is_whitespace);
-                                        let leading_prefix = &original[..original.len() - visible_value.len()];
-                                        let leading_chars = leading_prefix.chars().count();
-                                        let mut value = visible_value.to_owned();
-                                        let cell_lines = row.geometry.cells.get(cell_index).map(|g| g.lines.len()).unwrap_or(1).max(1);
-                                        let rect = Rect::from_min_size(Pos2::new(x, row_pos.min.y), Vec2::new(width, row.geometry.height));
-                                        let editor_height = (cell_lines as f32 * block.font_size * 1.55).min(row.geometry.height);
-                                        let editor_rect = Rect::from_min_size(
-                                            Pos2::new(x, row_pos.min.y + (row.geometry.height - editor_height) * 0.5),
-                                            Vec2::new(width, editor_height),
-                                        );
-                                        ui.painter().rect_stroke(rect, CornerRadius::same(2), Stroke::new(0.7, p.page_border), egui::StrokeKind::Inside);
-                                        #[allow(deprecated)]
-                                        let cell_id = Id::new(("table-cell", doc.id, block_index, row_index, cell_index));
-                                        let mut cell_layouter = |cell_ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-                                            let job = style::layout_table_cell(buf.as_str(), &cell_look, mode, width, row_index == 0);
-                                            cell_ui.ctx().fonts_mut(|f| f.layout_job(job))
-                                        };
-                                        let previous_clip = ui.clip_rect();
-                                        ui.set_clip_rect(previous_clip.intersect(rect));
-                                        let response = ui.put(editor_rect, TextEdit::multiline(&mut value).id(cell_id).frame(Frame::NONE).margin(Margin::ZERO).desired_width(width).desired_rows(cell_lines).font(FontId::new(block.font_size, fonts::family(look.face, false, false))).interactive(mode != Mode::Reading).return_key(None).layouter(&mut cell_layouter));
-                                        ui.set_clip_rect(previous_clip);
-                                        if row.geometry.cells.get(cell_index).is_some_and(|cell| cell.clipped) && !response.has_focus() {
-                                            ui.painter().text(rect.right_bottom() - Vec2::new(5.0, 3.0), Align2::RIGHT_BOTTOM, "…", FontId::proportional(block.font_size), p.muted);
-                                        }
-                                        let mask_job = style::layout_table_cell(&value, &cell_look, mode, width, row_index == 0);
-                                        let cell_mask = style::hidden_mask(&mask_job);
-                                        let global_char = edit::char_at(&doc.text, range.start);
-                                        for (offset, hidden) in cell_mask.into_iter().enumerate() {
-                                            if let Some(slot) = doc.mask.get_mut(global_char + leading_chars + offset) { *slot = hidden; }
-                                        }
-                                        if response.has_focus() {
-                                            if let Some(state) = TextEdit::load_state(&ctx, cell_id) {
-                                                if let Some(selection) = state.cursor.char_range() {
-                                                    doc.select(&ctx, (global_char + leading_chars + selection.secondary.index.0, global_char + leading_chars + selection.primary.index.0));
-                                                }
+
+                                    if let Some((ms, current)) = &search {
+                                        for m in &ms[matches_in(ms, chars.clone())] {
+                                            let at = |c: usize| {
+                                                let c = c.clamp(chars.start, chars.end) - chars.start;
+                                                galley.pos_from_cursor(CCursor::new(c)).translate(galley_pos.to_vec2())
+                                            };
+                                            for r in match_rects(*m, at) {
+                                                mark(*m, *current, r, &mut back);
                                             }
                                         }
-                                        if value != visible_value { pending_table_edits.push((range.clone(), format!("{leading_prefix}{value}"))); }
-                                        x += width + 12.0;
+                                    }
+                                    if let Some(pos) = link_click.filter(|pos| rect.contains(*pos)) {
+                                        open_url = char_under(&galley, pos - galley_pos)
+                                            .and_then(|c| markdown::url_at(shown_text, edit::byte_at(shown_text, c)));
+                                    }
+                                    if mode == Mode::Reading {
+                                        ui.painter().galley(galley_pos, galley, p.text);
+                                        continue;
+                                    }
+
+                                    let mut value = shown_text.to_owned();
+                                    let prev = load_selection(&ctx, cell_id).map_or(0, |s| s.1);
+                                    let mut layouter = |_: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| lay(buf.as_str());
+                                    let editor = TextEdit::multiline(&mut value)
+                                        .id(cell_id)
+                                        .frame(Frame::NONE.inner_margin(Margin::symmetric(g.pad_x.round() as i8, 0)))
+                                        .font(FontId::new(g.font, fonts::family(look.face, false, false)))
+                                        .desired_width(rect.width())
+                                        .desired_rows(1)
+                                        .min_size(rect.size())
+                                        .align(Align2([align, Align::Center]))
+                                        .lock_focus(true)
+                                        .return_key(None)
+                                        .layouter(&mut layouter);
+                                    let response = ui.put(rect, editor);
+                                    if !response.has_focus() {
+                                        continue;
+                                    }
+                                    front.push(Shape::rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.5, p.accent), egui::StrokeKind::Inside));
+
+                                    let changed = value != shown_text;
+                                    let mut sel = load_selection(&ctx, cell_id).unwrap_or((0, 0));
+                                    if changed {
+                                        let (clean, cursor) = table::clean_cell(&value, sel.1);
+                                        if clean != value {
+                                            value = clean;
+                                            sel = (cursor, cursor);
+                                            store_selection(&ctx, cell_id, sel);
+                                        }
+                                    }
+                                    let mask = if mode == Mode::Live {
+                                        style::hidden_mask(&style::cell_job(&value, &cell_look, width, row.header, align))
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    fix_cursor(&ctx, cell_id, &value, &mask, prev, changed);
+                                    sel = load_selection(&ctx, cell_id).unwrap_or(sel);
+                                    let len = value.chars().count();
+                                    let galley = lay(&value);
+                                    let line = galley.layout_from_cursor(CCursor::new(sel.1.min(len))).row;
+                                    // The page's cursor follows, for the commands.
+                                    let followed = (chars.start + sel.0, chars.start + sel.1);
+                                    store_selection(&ctx, id, followed);
+                                    active = Some(ActiveCell {
+                                        followed,
+                                        chars: chars.start..chars.start + len,
+                                        mask,
+                                        first_line: line == 0,
+                                        last_line: line + 1 >= galley.rows.len(),
+                                    });
+                                    if changed {
+                                        cell_edit = Some((bytes, value));
                                     }
                                 }
                             }
+                        }
+                        doc.cell = active;
 
+                        ui.painter().set(back_slot, Shape::Vec(back));
+                        ui.painter().add(Shape::Vec(ring));
+                        ui.painter().add(Shape::Vec(front));
+
+                        if let Some(pos) = click {
                             // Tick a to-do box when it is clicked.
-                            let (click, command) =
-                                ctx.input(|i| (if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None }, i.modifiers.command));
-                            if let Some(pos) = click {
-                                if let Some(h) = decos.hits.iter().find(|h| h.rect.contains(pos)) {
-                                    edit::toggle_task(&mut doc.text, lines[h.line].start_char);
-                                } else if (command || mode == Mode::Reading) && output.galley_pos.y <= pos.y {
-                                    // Ctrl/⌘-click (or any click while reading) opens a link.
-                                    let ci = output.galley.cursor_from_pos(pos - output.galley_pos).index.0;
-                                    let b = edit::byte_at(&doc.text, ci);
-                                    if let Some((_, _, _, url)) = markdown::link_at(&doc.text, b) {
-                                        ctx.open_url(egui::OpenUrl::new_tab(url));
-                                    }
-                                }
+                            if let Some(h) = sheet.decos.hits.iter().find(|h| h.rect.translate(origin).contains(pos)) {
+                                edit::toggle_task(&mut text, lines[h.line].start_char);
+                                edited = true;
+                            } else if link_click.is_some() && open_url.is_none() {
+                                open_url = char_under(&sheet.galley, pos.to_vec2() - origin).and_then(|c| {
+                                    let l = &lines[sheet.facts.line_at(c)];
+                                    let content = &text[l.range.start + l.content_start.min(l.range.len())..l.range.end];
+                                    let at = edit::byte_at(&text[l.range.clone()], c - l.start_char).checked_sub(l.content_start)?;
+                                    markdown::url_at(content, at)
+                                });
                             }
+                        }
+                        if let Some(url) = open_url {
+                            ctx.open_url(egui::OpenUrl::new_tab(url));
+                        }
 
-                            if !pending_table_edits.is_empty() {
-                                table::apply_cell_edits(&mut doc.text, pending_table_edits);
-                                doc.mask.clear();
-                            }
-                            if let Some(ci) = doc.scroll_to.take() {
-                                let r = output
-                                    .galley
-                                    .pos_from_cursor(CCursor::new(ci))
-                                    .translate(output.galley_pos.to_vec2());
-                                ui.scroll_to_rect(r.expand2(Vec2::new(0.0, 24.0)), Some(Align::Min));
-                            }
-                            if let Some(ci) = doc.reveal.take() {
-                                let r = output
-                                    .galley
-                                    .pos_from_cursor(CCursor::new(ci))
-                                    .translate(output.galley_pos.to_vec2());
-                                ui.scroll_to_rect(r.expand2(Vec2::new(0.0, 60.0)), None);
-                            }
-                        });
-                });
-                ui.add_space(24.0 * zoom);
+                        if let Some(c) = doc.scroll_to.take() {
+                            ui.scroll_to_rect(char_rect(c).expand2(Vec2::new(0.0, 24.0)), Some(Align::Min));
+                        }
+                        if let Some(c) = doc.reveal.take() {
+                            ui.scroll_to_rect(char_rect(c).expand2(Vec2::new(0.0, 60.0)), None);
+                        }
+                        if let Some((bytes, value)) = cell_edit {
+                            text.replace_range(bytes, &value);
+                            edited = true;
+                        }
+                    });
             });
+            ui.add_space(24.0 * zoom);
+        });
 
-        if mode == Mode::Live && ctx.memory(|m| m.has_focus(id)) {
-            let changed = doc.text.len() != text_before;
-            if changed {
-                let c = doc.selection(&ctx).1;
-                if let Some(n) = edit::cleanup_empty(&mut doc.text, c) {
-                    doc.set_cursor(&ctx, (n, n));
-                    doc.mask.clear();
+        if mode != Mode::Reading && ctx.memory(|m| m.has_focus(id)) {
+            let changed = text.len() != text_before;
+            if mode == Mode::Live {
+                let c = load_selection(&ctx, id).map_or(0, |s| s.1);
+                // Only after a deletion: typing `****` is no reason to take it away.
+                if text.len() < text_before {
+                    if let Some(n) = edit::cleanup_empty(&mut text, c) {
+                        store_selection(&ctx, id, (n, n));
+                        edited = true;
+                    }
                 }
             }
-            doc.fix_cursor(&ctx, prev_cursor, changed);
+            let sheet = cache.sheet(&ctx, &text, &setup);
+            let arrow = ctx.input(|i| [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight].iter().any(|k| i.key_pressed(*k)));
+            let c = load_selection(&ctx, id).map_or(0, |s| s.1);
+            if mode == Mode::Live && sheet.facts.lines[sheet.facts.line_at(c)].kind != LineKind::Table {
+                fix_cursor(&ctx, id, &text, cache.mask(&text), prev_cursor, changed);
+            }
+            doc.enter_cell(&ctx, &text, &sheet, arrow);
         }
+        if edited {
+            // Drawn from the text before this change.
+            ctx.request_repaint();
+        }
+        doc.text = text;
+        doc.cache = cache;
     }
 
     fn pending_dialog(&mut self, ctx: &egui::Context) {
@@ -2420,9 +2647,8 @@ impl EditorApp {
     }
 }
 
-/// Screen rectangles covering the characters `a..b` of a laid-out page.
-fn match_rects(galley: &egui::Galley, origin: Pos2, (a, b): (usize, usize)) -> Vec<Rect> {
-    let at = |i: usize| galley.pos_from_cursor(CCursor::new(i)).translate(origin.to_vec2());
+/// Rectangles covering the characters `a..b`, given where each one is.
+fn match_rects((a, b): (usize, usize), at: impl Fn(usize) -> Rect) -> Vec<Rect> {
     let same_row = |x: &Rect, y: &Rect| (x.min.y - y.min.y).abs() < 0.5;
     let (s, e) = (at(a), at(b));
     if same_row(&s, &e) {
@@ -2437,8 +2663,9 @@ fn match_rects(galley: &egui::Galley, origin: Pos2, (a, b): (usize, usize)) -> V
         .collect()
 }
 
-impl eframe::App for EditorApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl EditorApp {
+    /// One frame of the whole window.
+    fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.screenshot_tick(&ctx);
         self.apply_visuals(&ctx);
@@ -2581,6 +2808,7 @@ impl eframe::App for EditorApp {
             outline: self.show_outline,
             dark: self.dark,
             line_numbers: self.show_line_numbers,
+            margins: self.page_margins,
             max_table_lines_enabled: self.max_table_lines_enabled,
             max_table_lines: self.max_table_lines.clamp(1, 12) as u8,
             min_table_font_enabled: self.min_table_font_enabled,
@@ -2590,6 +2818,12 @@ impl eframe::App for EditorApp {
             can_undo: self.doc().history.can_undo(),
             can_redo: self.doc().history.can_redo(),
         });
+    }
+}
+
+impl eframe::App for EditorApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
     }
 
     /// Mac menu choices that edit text become the same events the keys would
@@ -2629,49 +2863,5 @@ impl eframe::App for EditorApp {
 }
 
 #[cfg(test)]
-mod table_cache_tests {
-    use super::*;
-    use std::cell::Cell;
-
-    #[test]
-    fn table_geometry_is_reused_until_layout_changes() {
-        let mut doc = Doc::new(
-            1,
-            "| A | B |\n|---|---|\n| alpha | beta |".into(),
-            None,
-        );
-        let calls = Cell::new(0);
-        let measure = |value: &str, _font: f32| {
-            calls.set(calls.get() + 1);
-            value.chars().count() as f32 * 7.0
-        };
-        let options = table::TableOptions::default();
-        let first = doc.table_blocks(Mode::Live, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
-        assert_eq!(first.len(), 1);
-        let measured = calls.get();
-        assert!(measured > 0);
-
-        let second = doc.table_blocks(Mode::Live, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
-        assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(calls.get(), measured);
-
-        // A view change invalidates the cached geometry even if every other
-        // layout input is identical.
-        let reading = doc.table_blocks(Mode::Reading, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
-        assert!(!Arc::ptr_eq(&first, &reading));
-        let after_mode_change = calls.get();
-        assert!(after_mode_change > measured);
-
-        let back_to_live = doc.table_blocks(Mode::Live, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
-        assert!(!Arc::ptr_eq(&reading, &back_to_live));
-        assert!(calls.get() > after_mode_change);
-
-        let resized = doc.table_blocks(Mode::Live, 301.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
-        assert!(!Arc::ptr_eq(&back_to_live, &resized));
-        let after_resize = calls.get();
-
-        let zoomed = doc.table_blocks(Mode::Live, 301.0, 1.1, 13.2, 19.8, Face::Sans, options, &measure);
-        assert!(!Arc::ptr_eq(&resized, &zoomed));
-        assert!(calls.get() > after_resize);
-    }
-}
+#[path = "app_tests.rs"]
+mod ui_tests;
