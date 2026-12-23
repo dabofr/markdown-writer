@@ -5,7 +5,7 @@ use crate::fonts::{self, Available, Face};
 use crate::markdown::{self, LineKind};
 use crate::pdf;
 use crate::recent;
-use crate::settings::{self, Settings};
+use crate::settings::{self, PageMargins, Settings};
 use crate::style::{self, Deco, Env, Look, Mode, Palette, TableLayout};
 use crate::table;
 use eframe::egui::{
@@ -14,6 +14,7 @@ use eframe::egui::{
     TextEdit, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -136,6 +137,20 @@ struct Doc {
     /// While quitting: the person chose "Don't Save" for this one.
     discard: bool,
     history: History,
+    /// Cached table geometry. Rebuilt only when the document or layout inputs change.
+    table_cache: Option<TableLayoutCache>,
+}
+
+struct TableLayoutCache {
+    source_hash: u64,
+    mode: Mode,
+    available_width: u32,
+    zoom: u32,
+    base_font: u32,
+    line_height: u32,
+    face: Face,
+    options: table::TableOptions,
+    blocks: Arc<Vec<table::TableBlockLayout>>,
 }
 
 impl Doc {
@@ -143,6 +158,7 @@ impl Doc {
         Self {
             id,
             history: History::new(&text),
+            table_cache: None,
             saved_text: text.clone(),
             text,
             path,
@@ -187,6 +203,59 @@ impl Doc {
         self.path.as_deref().is_some_and(|q| canon(q) == canon(p))
     }
 
+    fn table_blocks(
+        &mut self,
+        mode: Mode,
+        available_width: f32,
+        zoom: f32,
+        base_font: f32,
+        line_height: f32,
+        face: Face,
+        options: table::TableOptions,
+        measure: &dyn Fn(&str, f32) -> f32,
+    ) -> Arc<Vec<table::TableBlockLayout>> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.text.hash(&mut hasher);
+        let source_hash = hasher.finish();
+        let width_bits = available_width.to_bits();
+        let zoom_bits = zoom.to_bits();
+        let font_bits = base_font.to_bits();
+        let line_height_bits = line_height.to_bits();
+        if let Some(cache) = &self.table_cache {
+            if cache.source_hash == source_hash
+                && cache.mode == mode
+                && cache.available_width == width_bits
+                && cache.zoom == zoom_bits
+                && cache.base_font == font_bits
+                && cache.line_height == line_height_bits
+                && cache.face == face
+                && cache.options == options
+            {
+                return Arc::clone(&cache.blocks);
+            }
+        }
+        let blocks = Arc::new(table::layout_blocks(
+            &self.text,
+            available_width,
+            base_font,
+            line_height,
+            options,
+            measure,
+        ));
+        self.table_cache = Some(TableLayoutCache {
+            source_hash,
+            mode,
+            available_width: width_bits,
+            zoom: zoom_bits,
+            base_font: font_bits,
+            line_height: line_height_bits,
+            face,
+            options,
+            blocks: Arc::clone(&blocks),
+        });
+        blocks
+    }
+
     fn selection(&self, ctx: &egui::Context) -> (usize, usize) {
         let len = self.text.chars().count();
         egui::TextEdit::load_state(ctx, self.editor_id())
@@ -222,6 +291,7 @@ pub struct EditorApp {
     size: f32,
     /// Uniform scale for the whole document page, independent of text size.
     page_zoom: f32,
+    page_margins: PageMargins,
     show_outline: bool,
     show_line_numbers: bool,
     table_layout: TableLayout,
@@ -282,7 +352,9 @@ impl EditorApp {
             dark,
             face: Face::Sans,
             size: 17.0,
-            page_zoom: 1.0,
+            // Leave a visible workspace gutter around the page at first launch.
+            page_zoom: 0.95,
+            page_margins: saved_settings.page_margins,
             show_outline: true,
             show_line_numbers: true,
             table_layout: TableLayout::Fit,
@@ -1220,6 +1292,7 @@ impl EditorApp {
             max_table_lines_enabled: self.max_table_lines_enabled,
             max_table_lines: self.max_table_lines.clamp(1, 12) as u8,
             min_table_font_enabled: self.min_table_font_enabled,
+            page_margins: self.page_margins,
         };
         if current != self.saved_settings {
             settings::save(&current);
@@ -1498,6 +1571,11 @@ impl EditorApp {
                 ui.checkbox(&mut self.show_outline, "Show outline");
                 ui.checkbox(&mut self.dark, "Dark theme");
                 ui.checkbox(&mut self.show_line_numbers, "Show line numbers");
+                ui.menu_button("Page margins", |ui| {
+                    ui.radio_value(&mut self.page_margins, PageMargins::Reduced, "Reduced");
+                    ui.radio_value(&mut self.page_margins, PageMargins::Normal, "Normal");
+                    ui.radio_value(&mut self.page_margins, PageMargins::Large, "Large");
+                });
                 ui.menu_button("Table layout", |ui| {
                     ui.checkbox(&mut self.max_table_lines_enabled, "Max lines");
                     ui.add_enabled_ui(self.max_table_lines_enabled, |ui| {
@@ -1754,6 +1832,7 @@ impl EditorApp {
         let min_table_font = self.min_table_font;
         let search = (self.find.open && !self.find.query.is_empty()).then(|| (self.find.query.clone(), self.find.opts));
         let anchor = self.find_anchor(&ctx);
+        let page_margins = self.page_margins;
         let doc = &mut self.docs[self.active];
         let id = doc.editor_id();
         doc.ensure_pictures(&ctx);
@@ -1772,10 +1851,18 @@ impl EditorApp {
         }
         area.show(ui, |ui| {
                 let avail = viewport_w;
-                // Preserve the 100% layout and scale its physical size.
-                let page_w = (avail - 64.0).clamp(320.0, 860.0) * zoom;
-                let pad_x = if page_w > 600.0 * zoom { 64.0 * zoom } else { 28.0 * zoom };
-                let content_w = page_w - 2.0 * pad_x;
+                // At 100%, let the page use the full available editor width.
+                // The user-controlled margins affect only the content inset.
+                let page_w = (avail - 24.0).max(320.0) * zoom;
+                let (margin_x, margin_top, margin_bottom) = match page_margins {
+                    PageMargins::Reduced => (14.0, 20.0, 28.0),
+                    PageMargins::Normal => (32.0, 44.0, 52.0),
+                    PageMargins::Large => (56.0, 64.0, 76.0),
+                };
+                let pad_x = margin_x * zoom;
+                let pad_top = margin_top * zoom;
+                let pad_bottom = margin_bottom * zoom;
+                let content_w = (page_w - 2.0 * pad_x).max(120.0 * zoom);
                 let line_number_width = if mode == Mode::Reading || !show_line_numbers {
                     0.0
                 } else {
@@ -1788,7 +1875,24 @@ impl EditorApp {
                     job.append(value, 0.0, egui::TextFormat::simple(FontId::new(font, fonts::family(look.face, false, false)), p.text));
                     ctx.fonts_mut(|f| f.layout_job(job)).size().x
                 };
-                let table_blocks = if mode == Mode::Source { Vec::new() } else { table::layout_blocks(&doc.text, editor_wrap_width, look.size, (look.size * 1.55).round(), table::TableOptions { max_lines: self.max_table_lines_enabled.then_some(self.max_table_lines), min_font: self.min_table_font_enabled.then_some(self.min_table_font) }, &measure_cell) };
+                let table_options = table::TableOptions {
+                    max_lines: self.max_table_lines_enabled.then_some(self.max_table_lines),
+                    min_font: self.min_table_font_enabled.then_some(self.min_table_font),
+                };
+                let table_blocks = if mode == Mode::Source {
+                    Arc::new(Vec::new())
+                } else {
+                    doc.table_blocks(
+                        mode,
+                        editor_wrap_width,
+                        zoom,
+                        look.size,
+                        (look.size * 1.55).round(),
+                        look.face,
+                        table_options,
+                        &measure_cell,
+                    )
+                };
                 let table_w = if mode == Mode::Source { style::table_width(&doc.text, &look, mode, &env, editor_wrap_width, table_layout, min_table_font) } else { table_blocks.iter().filter(|b| b.horizontal_overflow).map(|b| b.column_widths.iter().sum::<f32>() + 12.0 * b.column_widths.len().saturating_sub(1) as f32).fold(0.0, f32::max) };
                 let render_content_w = content_w.max(table_w + line_number_width);
                 let render_page_w = render_content_w + 2.0 * pad_x as f32;
@@ -1809,12 +1913,12 @@ impl EditorApp {
                         .inner_margin(Margin {
                             left: pad_x.round() as i8,
                             right: pad_x.round() as i8,
-                            top: (52.0 * zoom).round() as i8,
-                            bottom: (72.0 * zoom).round() as i8,
+                            top: pad_top.round() as i8,
+                            bottom: pad_bottom.round() as i8,
                         })
                         .show(ui, |ui| {
                             ui.set_width(render_content_w);
-                            ui.set_min_height(((viewport_h - 48.0 - 124.0) * zoom).max(200.0 * zoom));
+                            ui.set_min_height((viewport_h - 24.0 - margin_top - margin_bottom - 8.0).max(200.0) * zoom);
                             let back_slot = ui.painter().add(Shape::Noop);
                             let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
                                 let mut job = style::layout(buf.as_str(), &look, mode, editor_wrap_width, table_layout, min_table_font, &env);
@@ -1824,8 +1928,11 @@ impl EditorApp {
                             };
                             let hint = RichText::new("Start writing…").color(p.muted).size(look.size);
                             let editor_width = (render_content_w - line_number_width).max(120.0);
+                            // A horizontal layout defaults to vertical centering. Since the page
+                            // fills at least the viewport height, that centers short documents
+                            // halfway down the page. Min alignment keeps the editor at the top.
                             let output = ui
-                                .horizontal(|ui| {
+                                .with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                                     if line_number_width > 0.0 {
                                         ui.add_space(line_number_width);
                                     }
@@ -1834,7 +1941,7 @@ impl EditorApp {
                                         .frame(Frame::NONE)
                                         .hint_text(hint)
                                         .desired_width(editor_width)
-                                        .desired_rows(24)
+                                        .desired_rows(1)
                                         .lock_focus(true)
                                         .interactive(mode != Mode::Reading)
                                         .layouter(&mut layouter)
@@ -1853,9 +1960,22 @@ impl EditorApp {
                                         .galley
                                         .pos_from_cursor(CCursor::new(line.start_char))
                                         .translate(output.galley_pos.to_vec2());
+                                    // Use the visual line's vertical centre, not its top edge.
+                                    // Table rows have their own computed height, while headings
+                                    // expose a taller cursor rectangle through the galley.
+                                    let center_y = if mode != Mode::Source && line.kind == markdown::LineKind::Table {
+                                        table_blocks
+                                            .iter()
+                                            .flat_map(|block| block.rows.iter())
+                                            .find(|row| row.start_char == line.start_char)
+                                            .map(|row| pos.min.y + row.geometry.height * 0.5)
+                                            .unwrap_or((pos.min.y + pos.max.y) * 0.5)
+                                    } else {
+                                        (pos.min.y + pos.max.y) * 0.5
+                                    };
                                     ui.painter().text(
-                                        Pos2::new(x, pos.min.y),
-                                        Align2::RIGHT_TOP,
+                                        Pos2::new(x, center_y),
+                                        Align2::RIGHT_CENTER,
                                         (index + 1).to_string(),
                                         FontId::monospace((look.size * 0.72).round()),
                                         p.muted,
@@ -2505,5 +2625,53 @@ impl eframe::App for EditorApp {
                 other => self.menu_queue.push(other),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod table_cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn table_geometry_is_reused_until_layout_changes() {
+        let mut doc = Doc::new(
+            1,
+            "| A | B |\n|---|---|\n| alpha | beta |".into(),
+            None,
+        );
+        let calls = Cell::new(0);
+        let measure = |value: &str, _font: f32| {
+            calls.set(calls.get() + 1);
+            value.chars().count() as f32 * 7.0
+        };
+        let options = table::TableOptions::default();
+        let first = doc.table_blocks(Mode::Live, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
+        assert_eq!(first.len(), 1);
+        let measured = calls.get();
+        assert!(measured > 0);
+
+        let second = doc.table_blocks(Mode::Live, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(calls.get(), measured);
+
+        // A view change invalidates the cached geometry even if every other
+        // layout input is identical.
+        let reading = doc.table_blocks(Mode::Reading, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
+        assert!(!Arc::ptr_eq(&first, &reading));
+        let after_mode_change = calls.get();
+        assert!(after_mode_change > measured);
+
+        let back_to_live = doc.table_blocks(Mode::Live, 300.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
+        assert!(!Arc::ptr_eq(&reading, &back_to_live));
+        assert!(calls.get() > after_mode_change);
+
+        let resized = doc.table_blocks(Mode::Live, 301.0, 1.0, 12.0, 18.0, Face::Sans, options, &measure);
+        assert!(!Arc::ptr_eq(&back_to_live, &resized));
+        let after_resize = calls.get();
+
+        let zoomed = doc.table_blocks(Mode::Live, 301.0, 1.1, 13.2, 19.8, Face::Sans, options, &measure);
+        assert!(!Arc::ptr_eq(&resized, &zoomed));
+        assert!(calls.get() > after_resize);
     }
 }
