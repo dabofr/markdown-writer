@@ -62,6 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Markdown Writer")
+        .with_maximized(true)
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([640.0, 420.0])
         .with_drag_and_drop(true);

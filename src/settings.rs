@@ -4,6 +4,13 @@ use crate::style::TableLayout;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PageMargins {
+    Reduced,
+    Normal,
+    Large,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Settings {
     pub dark: bool,
     // Kept for reading old settings files. The new table renderer does not use this mode.
@@ -12,6 +19,7 @@ pub struct Settings {
     pub max_table_lines_enabled: bool,
     pub max_table_lines: u8,
     pub min_table_font_enabled: bool,
+    pub page_margins: PageMargins,
 }
 
 impl Default for Settings {
@@ -23,6 +31,7 @@ impl Default for Settings {
             max_table_lines_enabled: false,
             max_table_lines: 3,
             min_table_font_enabled: false,
+            page_margins: PageMargins::Reduced,
         }
     }
 }
@@ -73,6 +82,13 @@ fn parse(contents: &str) -> Settings {
                 }
             }
             "min_table_font_enabled" => settings.min_table_font_enabled = value.trim() == "true",
+            "page_margins" => {
+                settings.page_margins = match value.trim() {
+                    "normal" => PageMargins::Normal,
+                    "large" => PageMargins::Large,
+                    _ => PageMargins::Reduced,
+                }
+            }
             _ => {}
         }
     }
@@ -93,12 +109,13 @@ fn save_to(path: &std::path::Path, settings: &Settings) {
         }
     }
     let contents = format!(
-        "dark={}\nmax_table_lines_enabled={}\nmax_table_lines={}\nmin_table_font_enabled={}\nmin_table_font={}\n",
+        "dark={}\nmax_table_lines_enabled={}\nmax_table_lines={}\nmin_table_font_enabled={}\nmin_table_font={}\npage_margins={}\n",
         settings.dark,
         settings.max_table_lines_enabled,
         settings.max_table_lines.clamp(1, 12),
         settings.min_table_font_enabled,
         settings.min_table_font.clamp(6, 14),
+        match settings.page_margins { PageMargins::Reduced => "reduced", PageMargins::Normal => "normal", PageMargins::Large => "large" },
     );
     let _ = std::fs::write(path, contents);
 }

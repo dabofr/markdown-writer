@@ -5,7 +5,7 @@ use crate::fonts::{self, Available, Face};
 use crate::markdown::{self, LineKind};
 use crate::pdf;
 use crate::recent;
-use crate::settings::{self, Settings};
+use crate::settings::{self, PageMargins, Settings};
 use crate::style::{self, Deco, Env, Look, Mode, Palette, TableLayout};
 use crate::table;
 use eframe::egui::{
@@ -287,6 +287,7 @@ pub struct EditorApp {
     size: f32,
     /// Uniform scale for the whole document page, independent of text size.
     page_zoom: f32,
+    page_margins: PageMargins,
     show_outline: bool,
     show_line_numbers: bool,
     table_layout: TableLayout,
@@ -348,6 +349,7 @@ impl EditorApp {
             face: Face::Sans,
             size: 17.0,
             page_zoom: 1.0,
+            page_margins: saved_settings.page_margins,
             show_outline: true,
             show_line_numbers: true,
             table_layout: TableLayout::Fit,
@@ -1285,6 +1287,7 @@ impl EditorApp {
             max_table_lines_enabled: self.max_table_lines_enabled,
             max_table_lines: self.max_table_lines.clamp(1, 12) as u8,
             min_table_font_enabled: self.min_table_font_enabled,
+            page_margins: self.page_margins,
         };
         if current != self.saved_settings {
             settings::save(&current);
@@ -1563,6 +1566,11 @@ impl EditorApp {
                 ui.checkbox(&mut self.show_outline, "Show outline");
                 ui.checkbox(&mut self.dark, "Dark theme");
                 ui.checkbox(&mut self.show_line_numbers, "Show line numbers");
+                ui.menu_button("Page margins", |ui| {
+                    ui.radio_value(&mut self.page_margins, PageMargins::Reduced, "Reduced");
+                    ui.radio_value(&mut self.page_margins, PageMargins::Normal, "Normal");
+                    ui.radio_value(&mut self.page_margins, PageMargins::Large, "Large");
+                });
                 ui.menu_button("Table layout", |ui| {
                     ui.checkbox(&mut self.max_table_lines_enabled, "Max lines");
                     ui.add_enabled_ui(self.max_table_lines_enabled, |ui| {
@@ -1819,6 +1827,7 @@ impl EditorApp {
         let min_table_font = self.min_table_font;
         let search = (self.find.open && !self.find.query.is_empty()).then(|| (self.find.query.clone(), self.find.opts));
         let anchor = self.find_anchor(&ctx);
+        let page_margins = self.page_margins;
         let doc = &mut self.docs[self.active];
         let id = doc.editor_id();
         doc.ensure_pictures(&ctx);
@@ -1837,10 +1846,18 @@ impl EditorApp {
         }
         area.show(ui, |ui| {
                 let avail = viewport_w;
-                // Preserve the 100% layout and scale its physical size.
-                let page_w = (avail - 64.0).clamp(320.0, 860.0) * zoom;
-                let pad_x = if page_w > 600.0 * zoom { 64.0 * zoom } else { 28.0 * zoom };
-                let content_w = page_w - 2.0 * pad_x;
+                // At 100%, let the page use the full available editor width.
+                // The user-controlled margins affect only the content inset.
+                let page_w = (avail - 24.0).max(320.0) * zoom;
+                let (margin_x, margin_top, margin_bottom) = match page_margins {
+                    PageMargins::Reduced => (14.0, 20.0, 28.0),
+                    PageMargins::Normal => (32.0, 44.0, 52.0),
+                    PageMargins::Large => (56.0, 64.0, 76.0),
+                };
+                let pad_x = margin_x * zoom;
+                let pad_top = margin_top * zoom;
+                let pad_bottom = margin_bottom * zoom;
+                let content_w = (page_w - 2.0 * pad_x).max(120.0 * zoom);
                 let line_number_width = if mode == Mode::Reading || !show_line_numbers {
                     0.0
                 } else {
@@ -1890,12 +1907,12 @@ impl EditorApp {
                         .inner_margin(Margin {
                             left: pad_x.round() as i8,
                             right: pad_x.round() as i8,
-                            top: (52.0 * zoom).round() as i8,
-                            bottom: (72.0 * zoom).round() as i8,
+                            top: pad_top.round() as i8,
+                            bottom: pad_bottom.round() as i8,
                         })
                         .show(ui, |ui| {
                             ui.set_width(render_content_w);
-                            ui.set_min_height(((viewport_h - 48.0 - 124.0) * zoom).max(200.0 * zoom));
+                            ui.set_min_height((viewport_h - 24.0 - margin_top - margin_bottom - 8.0).max(200.0) * zoom);
                             let back_slot = ui.painter().add(Shape::Noop);
                             let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
                                 let mut job = style::layout(buf.as_str(), &look, mode, editor_wrap_width, table_layout, min_table_font, &env);
@@ -1934,9 +1951,22 @@ impl EditorApp {
                                         .galley
                                         .pos_from_cursor(CCursor::new(line.start_char))
                                         .translate(output.galley_pos.to_vec2());
+                                    // Use the visual line's vertical centre, not its top edge.
+                                    // Table rows have their own computed height, while headings
+                                    // expose a taller cursor rectangle through the galley.
+                                    let center_y = if mode != Mode::Source && line.kind == markdown::LineKind::Table {
+                                        table_blocks
+                                            .iter()
+                                            .flat_map(|block| block.rows.iter())
+                                            .find(|row| row.start_char == line.start_char)
+                                            .map(|row| pos.min.y + row.geometry.height * 0.5)
+                                            .unwrap_or((pos.min.y + pos.max.y) * 0.5)
+                                    } else {
+                                        (pos.min.y + pos.max.y) * 0.5
+                                    };
                                     ui.painter().text(
-                                        Pos2::new(x, pos.min.y),
-                                        Align2::RIGHT_TOP,
+                                        Pos2::new(x, center_y),
+                                        Align2::RIGHT_CENTER,
                                         (index + 1).to_string(),
                                         FontId::monospace((look.size * 0.72).round()),
                                         p.muted,
