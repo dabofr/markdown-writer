@@ -1923,8 +1923,11 @@ impl EditorApp {
                             };
                             let hint = RichText::new("Start writing…").color(p.muted).size(look.size);
                             let editor_width = (render_content_w - line_number_width).max(120.0);
+                            // A horizontal layout defaults to vertical centering. Since the page
+                            // fills at least the viewport height, that centers short documents
+                            // halfway down the page. Min alignment keeps the editor at the top.
                             let output = ui
-                                .horizontal(|ui| {
+                                .with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                                     if line_number_width > 0.0 {
                                         ui.add_space(line_number_width);
                                     }
@@ -1933,8 +1936,6 @@ impl EditorApp {
                                         .frame(Frame::NONE)
                                         .hint_text(hint)
                                         .desired_width(editor_width)
-                                        // The page supplies the viewport's minimum height. Keeping a
-                                        // 24-row minimum on the editor vertically offsets short documents.
                                         .desired_rows(1)
                                         .lock_focus(true)
                                         .interactive(mode != Mode::Reading)
