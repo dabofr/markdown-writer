@@ -1,187 +1,233 @@
-//! Independent table-cell geometry. Markdown remains the source of truth.
-use std::ops::Range;
+//! Works out how tables are drawn: column widths, wrapped cells, row heights.
+//! Each cell is laid out by itself; the Markdown text stays the source of truth.
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+use crate::markdown::{self, LineInfo, LineKind};
+use eframe::egui::Align;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TableOptions {
+    /// Widen columns so no cell takes more lines than this.
     pub max_lines: Option<usize>,
+    /// Shrink the text down to this size before letting a table overflow.
     pub min_font: Option<f32>,
+    /// Never overflow, even if words have to be cut (paper can't scroll).
+    pub force_fit: bool,
 }
-impl Default for TableOptions {
-    fn default() -> Self {
-        Self {
-            max_lines: None,
-            min_font: None,
-        }
-    }
+
+/// How a piece of cell text measures up, in the styles it is shown with.
+pub trait Measure {
+    /// Width on a single line, and width of the longest word.
+    fn widths(&self, cell: &str, header: bool, font: f32) -> (f32, f32);
+    /// Number of lines, and height, when wrapped at a width.
+    fn wrapped(&self, cell: &str, header: bool, font: f32, width: f32) -> (usize, f32);
 }
+
 #[derive(Clone, Debug, PartialEq)]
-pub struct CellGeometry {
-    pub lines: Vec<Range<usize>>,
-    pub clipped: bool,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub struct RowGeometry {
-    pub cells: Vec<CellGeometry>,
+pub struct Cell {
+    /// The text shown and edited, without the spaces next to the bars,
+    /// as byte and character positions from the start of the table.
+    pub bytes: Range<usize>,
+    pub chars: Range<usize>,
+    /// Height of the text inside the cell.
     pub height: f32,
 }
+
 #[derive(Clone, Debug, PartialEq)]
-pub struct TableGeometry {
-    pub column_widths: Vec<f32>,
-    pub rows: Vec<RowGeometry>,
-    pub font_size: f32,
-    pub horizontal_overflow: bool,
+pub struct Row {
+    /// Line number, counted from the first line of the table.
+    pub line: usize,
+    pub header: bool,
+    pub height: f32,
+    pub cells: Vec<Cell>,
 }
 
-fn natural_widths(
-    source: &str,
-    rows: &[Vec<Range<usize>>],
-    font: f32,
-    measure: &dyn Fn(&str, f32) -> f32,
-) -> Vec<f32> {
-    let count = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let mut widths = vec![0.0_f32; count];
-    for row in rows {
-        for (i, range) in row.iter().enumerate() {
-            widths[i] = widths[i].max(measure(source[range.clone()].trim_start(), font));
-        }
-    }
-    widths
+#[derive(Clone, Debug, PartialEq)]
+pub struct Geometry {
+    /// Column widths, including the padding on both sides.
+    pub columns: Vec<f32>,
+    pub aligns: Vec<Align>,
+    pub rows: Vec<Row>,
+    pub font: f32,
+    pub width: f32,
+    pub pad_x: f32,
+    pub overflow: bool,
 }
-fn allocate_widths(natural: &[f32], available: f32, min_width: f32) -> (Vec<f32>, bool) {
-    if natural.is_empty() {
-        return (Vec::new(), false);
+
+impl Geometry {
+    /// Left edge of each column.
+    pub fn lefts(&self) -> impl Iterator<Item = f32> + '_ {
+        self.columns.iter().scan(0.0, |x, w| {
+            let left = *x;
+            *x += w;
+            Some(left)
+        })
     }
-    let gaps = 12.0 * natural.len().saturating_sub(1) as f32;
-    let room = (available - gaps).max(0.0);
-    if min_width * natural.len() as f32 > room {
-        return (vec![min_width; natural.len()], true);
+}
+
+/// One table and where it sits in the document.
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub first_line: usize,
+    pub line_count: usize,
+    pub start_byte: usize,
+    pub start_char: usize,
+    pub geometry: Arc<Geometry>,
+}
+
+impl Block {
+    pub fn cell_bytes(&self, cell: &Cell) -> Range<usize> {
+        self.start_byte + cell.bytes.start..self.start_byte + cell.bytes.end
     }
+
+    pub fn cell_chars(&self, cell: &Cell) -> Range<usize> {
+        self.start_char + cell.chars.start..self.start_char + cell.chars.end
+    }
+}
+
+/// What the layout depends on, besides the text of the table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Setup {
+    pub available: f32,
+    pub base_font: f32,
+    /// Size of one drawing unit, for the padding.
+    pub unit: f32,
+    pub options: TableOptions,
+}
+
+/// Tables laid out before, by their text, so that typing in one place
+/// doesn't lay out every table of the document again.
+#[derive(Default)]
+pub struct Cache {
+    setup: Option<Setup>,
+    known: HashMap<String, Arc<Geometry>>,
+}
+
+impl Cache {
+    pub fn blocks(&mut self, text: &str, lines: &[LineInfo], setup: Setup, measure: &dyn Measure) -> Vec<Block> {
+        let mut old = std::mem::take(&mut self.known);
+        if self.setup != Some(setup) {
+            self.setup = Some(setup);
+            old.clear();
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i].kind != LineKind::Table {
+                i += 1;
+                continue;
+            }
+            let first = i;
+            while i < lines.len() && lines[i].kind == LineKind::Table {
+                i += 1;
+            }
+            let source = &text[lines[first].range.start..lines[i - 1].range.end];
+            let geometry = match self.known.get(source) {
+                Some(g) => Arc::clone(g),
+                None => {
+                    let (key, g) = old
+                        .remove_entry(source)
+                        .unwrap_or_else(|| (source.to_string(), Arc::new(layout(source, setup, measure))));
+                    self.known.insert(key, Arc::clone(&g));
+                    g
+                }
+            };
+            out.push(Block {
+                first_line: first,
+                line_count: i - first,
+                start_byte: lines[first].range.start,
+                start_char: lines[first].start_char,
+                geometry,
+            });
+        }
+        out
+    }
+}
+
+/// The part of a cell that is shown: no spaces next to the bars. An empty
+/// cell keeps one space before the place where typing starts.
+fn shown(raw: &str) -> Range<usize> {
+    let start = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+    if start == raw.len() {
+        let at = raw.len().min(1);
+        return at..at;
+    }
+    let end = if raw.ends_with(' ') { raw.len() - 1 } else { raw.len() };
+    start..end.max(start)
+}
+
+/// The shown part of every cell of a row, as byte positions in the line.
+pub fn shown_cells(raw: &str) -> Vec<Range<usize>> {
+    markdown::table_cell_ranges(raw)
+        .into_iter()
+        .map(|r| {
+            let part = shown(&raw[r.clone()]);
+            r.start + part.start..r.start + part.end
+        })
+        .collect()
+}
+
+fn aligns(divider: &str) -> Vec<Align> {
+    markdown::column_aligns(divider)
+        .into_iter()
+        .map(|a| match a {
+            Some("center") => Align::Center,
+            Some("right") => Align::Max,
+            _ => Align::Min,
+        })
+        .collect()
+}
+
+/// Lower the largest values to a common ceiling so that they add up to `room`.
+fn ceiling(values: &[f32], room: f32) -> f32 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let mut left = room;
+    for (i, v) in sorted.iter().enumerate() {
+        let share = left / (sorted.len() - i) as f32;
+        if *v >= share {
+            return share;
+        }
+        left -= v;
+    }
+    f32::INFINITY
+}
+
+/// Share the room between columns, as web browsers do: each gets at least
+/// `floor`, and what is left goes to the columns that still want more.
+/// Returns the widths and whether they are wider than the room.
+fn share(natural: &[f32], floor: &[f32], room: f32, least: f32) -> (Vec<f32>, bool) {
     if natural.iter().sum::<f32>() <= room {
         return (natural.to_vec(), false);
     }
-    let mut low = 0.0;
-    let mut high = 1.0;
-    for _ in 0..28 {
-        let mid = (low + high) * 0.5;
-        let total = natural
-            .iter()
-            .map(|w| (w * mid).max(min_width))
-            .sum::<f32>();
-        if total > room {
-            high = mid;
-        } else {
-            low = mid;
+    let mut floor: Vec<f32> = floor.iter().zip(natural).map(|(f, n)| f.min(*n)).collect();
+    if floor.iter().sum::<f32>() > room {
+        let top = ceiling(&floor, room).max(least);
+        for f in &mut floor {
+            *f = f.min(top);
         }
     }
-    (
-        natural.iter().map(|w| (w * low).max(min_width)).collect(),
-        false,
-    )
+    let base = floor.iter().sum::<f32>();
+    let spare = room - base;
+    if spare <= 0.0 {
+        return (floor, spare < -0.5);
+    }
+    let want = natural.iter().sum::<f32>() - base;
+    let widths = natural.iter().zip(&floor).map(|(n, f)| f + (n - f) * spare / want.max(f32::EPSILON)).collect();
+    (widths, false)
 }
-fn visual_lines(
-    source: &str,
-    range: Range<usize>,
-    width: f32,
-    font: f32,
-    max_lines: Option<usize>,
-    measure: &dyn Fn(&str, f32) -> f32,
-) -> CellGeometry {
-    let raw_value = &source[range.clone()];
-    let leading_bytes = raw_value.len() - raw_value.trim_start().len();
-    let value = &raw_value[leading_bytes..];
-    let source_start = range.start + leading_bytes;
-    if value.is_empty() {
-        return CellGeometry {
-            lines: vec![source_start..range.end],
-            clipped: false,
-        };
-    }
 
-    // Measuring every growing character prefix makes a cell quadratic in its
-    // length. Find the longest fitting prefix with binary search instead.
-    let boundaries: Vec<usize> = value
-        .char_indices()
-        .map(|(offset, _)| offset)
-        .chain(std::iter::once(value.len()))
-        .collect();
-    let char_count = boundaries.len() - 1;
-    let mut lines = Vec::new();
-    let mut line_start = 0;
-    while line_start < char_count {
-        let mut low = line_start + 1;
-        let mut high = char_count;
-        let mut best = line_start + 1; // Keep one character even if it is wider than the cell.
-        while low <= high {
-            let middle = low + (high - low) / 2;
-            let candidate = &value[boundaries[line_start]..boundaries[middle]];
-            if measure(candidate, font) <= width {
-                best = middle;
-                low = middle + 1;
-            } else {
-                high = middle - 1;
-            }
-        }
-
-        if best == char_count {
-            lines.push((source_start + boundaries[line_start])..(source_start + value.len()));
-            break;
-        }
-
-        // Prefer the last whitespace in the fitting prefix, matching the old
-        // greedy wrapping policy. If the next character is whitespace, keep it
-        // on the preceding line just as the previous character-by-character
-        // implementation did.
-        let mut split = best;
-        for index in line_start..best {
-            let ch = value[boundaries[index]..boundaries[index + 1]]
-                .chars()
-                .next()
-                .expect("character boundary must contain a character");
-            if ch.is_whitespace() {
-                split = index + 1;
-            }
-        }
-        if split == best {
-            let next = value[boundaries[best]..boundaries[best + 1]]
-                .chars()
-                .next()
-                .expect("character boundary must contain a character");
-            if next.is_whitespace() {
-                split = best + 1;
-            }
-        }
-        lines.push((source_start + boundaries[line_start])..(source_start + boundaries[split]));
-        line_start = split;
+/// The narrowest width at which a cell takes no more than `limit` lines.
+fn width_for_lines(cell: &str, header: bool, font: f32, limit: usize, from: f32, natural: f32, measure: &dyn Measure) -> f32 {
+    if measure.wrapped(cell, header, font, from).0 <= limit {
+        return from;
     }
-
-    let clipped = max_lines.is_some_and(|limit| lines.len() > limit.max(1));
-    if let Some(limit) = max_lines {
-        lines.truncate(limit.max(1));
-    }
-    CellGeometry { lines, clipped }
-}
-fn width_for_line_limit(
-    source: &str,
-    range: Range<usize>,
-    current_width: f32,
-    font: f32,
-    limit: usize,
-    measure: &dyn Fn(&str, f32) -> f32,
-) -> f32 {
-    let full_width = measure(source[range.clone()].trim_start(), font).max(current_width);
-    let lines_at = |width| {
-        visual_lines(source, range.clone(), width, font, None, measure)
-            .lines
-            .len()
-    };
-    if lines_at(current_width) <= limit {
-        return current_width;
-    }
-    let mut low = current_width;
-    let mut high = full_width;
-    for _ in 0..24 {
+    let (mut low, mut high) = (from, natural);
+    while high - low > 2.0 {
         let middle = (low + high) * 0.5;
-        if lines_at(middle) <= limit {
+        if measure.wrapped(cell, header, font, middle).0 <= limit {
             high = middle;
         } else {
             low = middle;
@@ -190,463 +236,288 @@ fn width_for_line_limit(
     high
 }
 
-fn widths_at_font(
-    source: &str,
-    rows: &[Vec<Range<usize>>],
-    available_width: f32,
-    font_size: f32,
-    options: TableOptions,
-    measure: &dyn Fn(&str, f32) -> f32,
-) -> (Vec<f32>, bool) {
-    let natural = natural_widths(source, rows, font_size, measure);
-    let (mut widths, _) = allocate_widths(&natural, available_width, font_size * 4.5);
+/// Lay out one table. `source` starts at the first character of its first line.
+pub fn layout(source: &str, setup: Setup, measure: &dyn Measure) -> Geometry {
+    let Setup { available, base_font, unit, options } = setup;
+    let pad_x = 8.0 * unit;
+    let pad_y = 4.0 * unit;
 
-    if let Some(limit) = options.max_lines {
-        let limit = limit.max(1);
-        for row in rows {
-            for (column, range) in row.iter().enumerate() {
-                let current = widths.get(column).copied().unwrap_or(font_size * 4.5);
-                if visual_lines(source, range.clone(), current, font_size, None, measure)
-                    .lines
-                    .len()
-                    > limit
-                {
-                    let required = width_for_line_limit(
-                        source,
-                        range.clone(),
-                        current,
-                        font_size,
-                        limit,
+    let mut rows: Vec<Row> = Vec::new();
+    let mut column_aligns = Vec::new();
+    let (mut byte, mut chr) = (0, 0);
+    let mut lines = source.split('\n').enumerate().peekable();
+    while let Some((line, raw)) = lines.next() {
+        if markdown::is_table_divider(raw) {
+            if column_aligns.is_empty() {
+                column_aligns = aligns(raw);
+            }
+        } else {
+            let mut cells = Vec::new();
+            let (mut at, mut at_char) = (0, 0);
+            for Range { start: from, end: to } in shown_cells(raw) {
+                let from_char = at_char + raw[at..from].chars().count();
+                let to_char = from_char + raw[from..to].chars().count();
+                (at, at_char) = (to, to_char);
+                cells.push(Cell { bytes: byte + from..byte + to, chars: chr + from_char..chr + to_char, height: 0.0 });
+            }
+            let header = lines.peek().is_some_and(|(_, next)| markdown::is_table_divider(next));
+            rows.push(Row { line, header, height: 0.0, cells });
+        }
+        byte += raw.len() + 1;
+        chr += raw.chars().count() + 1;
+    }
+
+    let count = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+    column_aligns.resize(count, Align::Min);
+    let mut natural = vec![0.0_f32; count];
+    let mut longest = vec![0.0_f32; count];
+    let mut widths: Vec<Vec<f32>> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut own = Vec::with_capacity(row.cells.len());
+        for (k, cell) in row.cells.iter().enumerate() {
+            let (n, w) = measure.widths(&source[cell.bytes.clone()], row.header, base_font);
+            // A little slack, so rounding never wraps a line that fits.
+            natural[k] = natural[k].max(n + 1.0);
+            longest[k] = longest[k].max(w + 1.0);
+            own.push(n + 1.0);
+        }
+        widths.push(own);
+    }
+
+    let room = (available - 2.0 * pad_x * count as f32).max(0.0);
+    let columns_at = |font: f32| -> (Vec<f32>, bool) {
+        let scale = font / base_font;
+        let least = if options.force_fit { 0.0 } else { 4.5 * font };
+        let natural: Vec<f32> = natural.iter().map(|w| (w * scale).max(font)).collect();
+        let mut floor: Vec<f32> = longest.iter().map(|w| w * scale).collect();
+        if let Some(limit) = options.max_lines {
+            // Start from the widths without a limit: most cells already fit.
+            let (start, _) = share(&natural, &floor, room, least);
+            for (row, own) in rows.iter().zip(&widths) {
+                for (k, cell) in row.cells.iter().enumerate() {
+                    let need = width_for_lines(
+                        &source[cell.bytes.clone()],
+                        row.header,
+                        font,
+                        limit.max(1),
+                        floor[k].min(start[k]),
+                        own[k] * scale,
                         measure,
                     );
-                    if let Some(width) = widths.get_mut(column) {
-                        *width = width.max(required);
-                    }
+                    floor[k] = floor[k].max(need);
                 }
             }
+            if floor.iter().sum::<f32>() > room {
+                return (floor, true);
+            }
         }
-    }
+        share(&natural, &floor, room, least)
+    };
 
-    let gaps = 12.0 * widths.len().saturating_sub(1) as f32;
-    let overflow = widths.iter().sum::<f32>() + gaps > available_width + 0.5;
-    (widths, overflow)
-}
-
-/// Calculate independent cell wrapping and row heights. When a line limit is
-/// active, widen columns as needed; horizontal scrolling is the final fallback.
-pub fn layout_table(
-    source: &str,
-    rows: &[Vec<Range<usize>>],
-    available_width: f32,
-    base_font: f32,
-    line_height: f32,
-    options: TableOptions,
-    measure: &dyn Fn(&str, f32) -> f32,
-) -> TableGeometry {
-    let mut font_size = base_font;
-    let (mut widths, mut overflow) =
-        widths_at_font(source, rows, available_width, font_size, options, measure);
-
-    if overflow {
-        if let Some(min_font) = options.min_font {
-            let minimum = min_font.clamp(6.0, base_font);
-            let (minimum_widths, minimum_overflow) =
-                widths_at_font(source, rows, available_width, minimum, options, measure);
-            if minimum_overflow {
-                font_size = minimum;
-                widths = minimum_widths;
-                overflow = true;
+    let mut font = base_font;
+    let (mut columns, mut overflow) = columns_at(font);
+    if let (true, Some(min_font)) = (overflow, options.min_font) {
+        // Whole steps of half a unit: every new size has to be drawn into
+        // the font texture, so in-between sizes are costly.
+        let step = 0.5 * unit;
+        let (mut low, mut high) = (0, ((base_font - min_font.min(base_font)) / step).floor() as usize);
+        while low < high {
+            let middle = (low + high) / 2;
+            if columns_at(base_font - middle as f32 * step).1 {
+                low = middle + 1;
             } else {
-                let mut low = minimum;
-                let mut high = base_font;
-                let mut best_widths = minimum_widths;
-                for _ in 0..20 {
-                    let middle = (low + high) * 0.5;
-                    let (candidate_widths, candidate_overflow) =
-                        widths_at_font(source, rows, available_width, middle, options, measure);
-                    if candidate_overflow {
-                        high = middle;
-                    } else {
-                        low = middle;
-                        best_widths = candidate_widths;
-                    }
-                }
-                font_size = low;
-                widths = best_widths;
-                overflow = false;
+                high = middle;
             }
         }
+        font = base_font - low as f32 * step;
+        (columns, overflow) = columns_at(font);
     }
 
-    let effective_line_height = line_height * (font_size / base_font.max(1.0));
-    let mut result_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut cells = Vec::with_capacity(row.len());
-        let mut height = effective_line_height;
-        for (index, range) in row.iter().enumerate() {
-            let cell = visual_lines(
-                source,
-                range.clone(),
-                widths.get(index).copied().unwrap_or(font_size * 4.5),
-                font_size,
-                options.max_lines,
-                measure,
-            );
-            height = height.max(cell.lines.len() as f32 * effective_line_height);
-            cells.push(cell);
+    for row in &mut rows {
+        for (cell, width) in row.cells.iter_mut().zip(&columns) {
+            cell.height = measure.wrapped(&source[cell.bytes.clone()], row.header, font, *width).1;
+            row.height = row.height.max(cell.height);
         }
-        result_rows.push(RowGeometry { cells, height });
+        row.height = (row.height + 2.0 * pad_y).ceil();
     }
-
-    TableGeometry {
-        column_widths: widths,
-        rows: result_rows,
-        font_size,
-        horizontal_overflow: overflow,
+    for w in &mut columns {
+        *w += 2.0 * pad_x;
     }
-}
-#[derive(Clone, Debug)]
-pub struct TableRowLayout {
-    pub start_char: usize,
-    pub source_range: Range<usize>,
-    pub cells: Vec<Range<usize>>,
-    pub geometry: RowGeometry,
-}
-#[derive(Clone, Debug)]
-pub struct TableBlockLayout {
-    pub rows: Vec<TableRowLayout>,
-    pub column_widths: Vec<f32>,
-    pub font_size: f32,
-    pub horizontal_overflow: bool,
+    Geometry {
+        width: columns.iter().sum(),
+        columns,
+        aligns: column_aligns,
+        rows,
+        font,
+        pad_x,
+        overflow,
+    }
 }
 
-pub fn layout_blocks(
-    source: &str,
-    available_width: f32,
-    base_font: f32,
-    line_height: f32,
-    options: TableOptions,
-    measure: &dyn Fn(&str, f32) -> f32,
-) -> Vec<TableBlockLayout> {
-    let lines = crate::markdown::lines(source);
-    let mut blocks = Vec::new();
-    let mut index = 0;
-    while index < lines.len() {
-        if lines[index].kind != crate::markdown::LineKind::Table {
-            index += 1;
+/// Text typed or pasted into a cell, made safe for a table row: no line
+/// breaks, and every `|` escaped. Returns the text and the moved cursor.
+pub fn clean_cell(value: &str, cursor: usize) -> (String, usize) {
+    let mut out = String::with_capacity(value.len());
+    let mut moved = cursor;
+    let mut escaped = false;
+    let mut skip_lf = false;
+    for (i, c) in value.chars().enumerate() {
+        let before = i < cursor;
+        if skip_lf && c == '\n' {
+            moved -= usize::from(before);
+            skip_lf = false;
             continue;
         }
-        let start = index;
-        while index < lines.len() && lines[index].kind == crate::markdown::LineKind::Table {
-            index += 1;
-        }
-        let mut source_rows = Vec::new();
-        let mut metadata = Vec::new();
-        for line_index in start..index {
-            let line = &lines[line_index];
-            let raw = &source[line.range.clone()];
-            if crate::markdown::is_table_divider(raw) {
-                continue;
+        skip_lf = c == '\r';
+        match c {
+            '\n' | '\r' => out.push(' '),
+            '|' if !escaped => {
+                out.push_str("\\|");
+                moved += usize::from(before);
             }
-            let cells: Vec<Range<usize>> = crate::markdown::table_cell_ranges(raw)
-                .into_iter()
-                .map(|cell| (line.range.start + cell.start)..(line.range.start + cell.end))
-                .collect();
-            source_rows.push(cells.clone());
-            metadata.push((line.start_char, line.range.clone(), cells));
+            c => out.push(c),
         }
-        let geometry = layout_table(
-            source,
-            &source_rows,
-            available_width,
-            base_font,
-            line_height,
-            options,
-            measure,
-        );
-        let rows = metadata
-            .into_iter()
-            .zip(geometry.rows.into_iter())
-            .map(
-                |((start_char, source_range, cells), geometry)| TableRowLayout {
-                    start_char,
-                    source_range,
-                    cells,
-                    geometry,
-                },
-            )
-            .collect();
-        blocks.push(TableBlockLayout {
-            rows,
-            column_widths: geometry.column_widths,
-            font_size: geometry.font_size,
-            horizontal_overflow: geometry.horizontal_overflow,
-        });
+        escaped = c == '\\' && !escaped;
     }
-    blocks
-}
-/// Apply multiple cell edits from right to left so earlier byte ranges remain valid.
-pub fn apply_cell_edits(source: &mut String, mut edits: Vec<(Range<usize>, String)>) {
-    edits.sort_by_key(|(range, _)| range.start);
-    for (range, value) in edits.into_iter().rev() {
-        source.replace_range(range, &value);
+    // A last backslash would swallow the bar that ends the cell.
+    if escaped {
+        out.push(' ');
     }
-}
-
-pub fn hide_table_text(job: &mut eframe::egui::text::LayoutJob, blocks: &[TableBlockLayout]) {
-    for block in blocks {
-        for row in &block.rows {
-            let start = row.source_range.start;
-            let end = row.source_range.end.saturating_add(1);
-            for section in &mut job.sections {
-                if section.byte_range.start.0 < end && section.byte_range.end.0 > start {
-                    section.format.font_id.size = 1.0;
-                    section.format.color = eframe::egui::Color32::TRANSPARENT;
-                    section.format.background = eframe::egui::Color32::TRANSPARENT;
-                    section.format.extra_letter_spacing = -0.6;
-                    section.format.line_height = Some(row.geometry.height);
-                }
-            }
-        }
-    }
+    (out, moved)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn ranges(source: &str, rows: &[&[&str]]) -> Vec<Vec<Range<usize>>> {
-        let mut search_from = 0;
-        rows.iter()
-            .map(|row| {
-                row.iter()
-                    .map(|cell| {
-                        let at = source[search_from..].find(cell).unwrap() + search_from;
-                        search_from = at + cell.len();
-                        at..at + cell.len()
-                    })
-                    .collect()
-            })
-            .collect()
+    use std::cell::Cell as Counter;
+
+    /// Letters half as wide as the font is tall, words wrapped greedily.
+    #[derive(Default)]
+    struct Mono(Counter<usize>);
+
+    impl Measure for Mono {
+        fn widths(&self, cell: &str, _header: bool, font: f32) -> (f32, f32) {
+            self.0.set(self.0.get() + 1);
+            let w = |s: &str| s.chars().count() as f32 * font * 0.5;
+            (w(cell), cell.split_whitespace().map(w).fold(0.0, f32::max))
+        }
+        fn wrapped(&self, cell: &str, _header: bool, font: f32, width: f32) -> (usize, f32) {
+            self.0.set(self.0.get() + 1);
+            let per_line = ((width / (font * 0.5)) as usize).max(1);
+            let (mut rows, mut used) = (1, 0);
+            for word in cell.split_whitespace().map(|w| w.chars().count()) {
+                if used > 0 && used + 1 + word <= per_line {
+                    used += 1 + word;
+                } else {
+                    rows += usize::from(used > 0) + word.saturating_sub(1) / per_line;
+                    used = (word.max(1) - 1) % per_line + 1;
+                }
+            }
+            (rows, rows as f32 * font * 1.5)
+        }
     }
-    #[test]
-    fn cells_wrap_independently_and_row_height_tracks_tallest_cell() {
-        let source = "Short|a much longer cell with several words";
-        let rows = ranges(
-            source,
-            &[&["Short", "a much longer cell with several words"]],
-        );
-        let g = layout_table(
-            source,
-            &rows,
-            180.0,
-            12.0,
-            18.0,
-            TableOptions::default(),
-            &|s, _| s.chars().count() as f32 * 7.0,
-        );
-        assert!(g.rows[0].cells[1].lines.len() > g.rows[0].cells[0].lines.len());
-        assert_eq!(
-            g.rows[0].height,
-            g.rows[0].cells[1].lines.len() as f32 * 18.0
-        );
+
+    fn setup(available: f32, options: TableOptions) -> Setup {
+        Setup { available, base_font: 12.0, unit: 1.0, options }
     }
+
+    fn lay(source: &str, available: f32, options: TableOptions) -> Geometry {
+        layout(source, setup(available, options), &Mono::default())
+    }
+
+    const WIDE: &str = "| ID | Scenario |\n|---|---|\n| REC-DATA-01 | a much longer cell with several words in it |";
+
     #[test]
-    fn each_row_gets_its_own_height_from_its_tallest_cell() {
-        let source = "a|b c d e f g h i j k l m n o p q r s t u v w x y z\nshort|tiny";
-        let rows = ranges(source, &[&["a", "b c d e f g h i j k l m n o p q r s t u v w x y z"], &["short", "tiny"]]);
-        let geometry = layout_table(
-            source,
-            &rows,
-            150.0,
-            12.0,
-            18.0,
-            TableOptions::default(),
-            &|value, _| value.chars().count() as f32 * 7.0,
-        );
-        assert!(geometry.rows[0].height > geometry.rows[1].height);
-        assert_eq!(geometry.rows[1].height, 18.0);
+    fn rows_grow_with_their_tallest_cell() {
+        let g = lay(WIDE, 220.0, TableOptions::default());
+        assert!(g.rows[1].height > g.rows[0].height);
+        assert!(g.rows[0].header && !g.rows[1].header);
+        assert!(!g.overflow && g.width <= 220.5);
     }
 
     #[test]
-    fn max_lines_is_optional_and_widens_cells_to_respect_the_cap() {
-        let source = "one two three four five";
-        let rows = ranges(source, &[&["one two three four five"]]);
-        let measure = |s: &str, _| s.chars().count() as f32 * 8.0;
-        let normal = layout_table(
-            source,
-            &rows,
-            60.0,
-            12.0,
-            18.0,
-            TableOptions::default(),
-            &measure,
-        );
-        let limited = layout_table(
-            source,
-            &rows,
-            60.0,
-            12.0,
-            18.0,
-            TableOptions {
-                max_lines: Some(2),
-                min_font: None,
-            },
-            &measure,
-        );
-        assert!(normal.rows[0].cells[0].lines.len() > 2);
-        assert_eq!(limited.rows[0].cells[0].lines.len(), 2);
-        assert!(!limited.rows[0].cells[0].clipped);
-        assert!(limited.horizontal_overflow);
-    }
-    #[test]
-    fn minimum_font_is_tried_before_horizontal_scrolling_for_a_line_cap() {
-        let source = "alpha beta gamma delta";
-        let rows = ranges(source, &[&["alpha beta gamma delta"]]);
-        let g = layout_table(
-            source,
-            &rows,
-            48.0,
-            12.0,
-            18.0,
-            TableOptions {
-                max_lines: Some(2),
-                min_font: Some(8.0),
-            },
-            &|s, font| s.chars().count() as f32 * font * 0.5,
-        );
-        assert!(g.font_size >= 8.0 && g.font_size < 12.0);
-        assert!(!g.horizontal_overflow);
-        assert!(g.rows[0].cells[0].lines.len() <= 2);
-    }
-    #[test]
-    fn horizontal_scroll_is_the_fallback_when_the_minimum_font_still_cannot_fit() {
-        let source = "a very long unbroken cell value";
-        let rows = ranges(source, &[&["a very long unbroken cell value"]]);
-        let g = layout_table(
-            source,
-            &rows,
-            32.0,
-            12.0,
-            18.0,
-            TableOptions {
-                max_lines: Some(1),
-                min_font: Some(6.0),
-            },
-            &|s, font| s.chars().count() as f32 * font * 0.5,
-        );
-        assert_eq!(g.font_size, 6.0);
-        assert!(g.horizontal_overflow);
-        assert_eq!(g.rows[0].cells[0].lines.len(), 1);
-    }
-    #[test]
-    fn minimum_font_is_applied_only_when_width_cannot_be_allocated() {
-        let source = "verylongfirstcolumn|verylongsecondcolumn";
-        let rows = ranges(source, &[&["verylongfirstcolumn", "verylongsecondcolumn"]]);
-        let g = layout_table(
-            source,
-            &rows,
-            70.0,
-            12.0,
-            18.0,
-            TableOptions {
-                max_lines: None,
-                min_font: Some(8.0),
-            },
-            &|s, font| s.chars().count() as f32 * font,
-        );
-        assert!(g.font_size <= 12.0);
-        assert!(g.horizontal_overflow || g.font_size < 12.0);
-    }
-    #[test]
-    fn blocks_keep_source_line_and_cell_mapping() {
-        let source = "before\n| A | B |\n|---|---|\n| x | longer text |\nafter";
-        let blocks = layout_blocks(
-            source,
-            160.0,
-            12.0,
-            18.0,
-            TableOptions::default(),
-            &|s, _| s.chars().count() as f32 * 6.0,
-        );
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].rows.len(), 2);
-        assert_eq!(&source[blocks[0].rows[1].cells[1].clone()], " longer text ");
-    }
-    #[test]
-    fn multiple_cell_edits_keep_original_ranges_valid() {
-        let mut source = String::from("| one | two |");
-        let cell_ranges = ranges(&source, &[&["one", "two"]]);
-        apply_cell_edits(
-            &mut source,
-            vec![
-                (cell_ranges[0][0].clone(), "a much longer value".into()),
-                (cell_ranges[0][1].clone(), "x".into()),
-            ],
-        );
-        assert_eq!(source, "| a much longer value | x |");
+    fn short_columns_keep_their_words_whole() {
+        let g = lay(WIDE, 220.0, TableOptions::default());
+        // "REC-DATA-01" is 66 wide: it gives nothing up to the long column.
+        assert!(g.columns[0] - 2.0 * g.pad_x >= 66.0, "{:?}", g.columns);
     }
 
     #[test]
-    fn leading_cell_whitespace_is_ignored_for_width_and_wrapping() {
-        let source = "   Rec-DATA-01";
-        let rows = ranges(source, &[&["   Rec-DATA-01"]]);
-        let geometry = layout_table(
-            source,
-            &rows,
-            80.0,
-            12.0,
-            18.0,
-            TableOptions::default(),
-            &|value, _| value.chars().count() as f32 * 7.0,
-        );
-        assert_eq!(geometry.rows[0].cells[0].lines.len(), 1);
-        assert_eq!(&source[geometry.rows[0].cells[0].lines[0].clone()], "Rec-DATA-01");
+    fn narrow_tables_keep_their_natural_width() {
+        let g = lay("| a | b |\n|---|---|\n| c | d |", 500.0, TableOptions::default());
+        assert!(g.width < 100.0 && !g.overflow);
     }
 
     #[test]
-    fn unicode_wrapping_keeps_valid_byte_ranges_and_all_text() {
-        let source = "éclair très long texte";
-        let rows = ranges(source, &[&["éclair très long texte"]]);
-        let g = layout_table(
-            source,
-            &rows,
-            55.0,
-            12.0,
-            18.0,
-            TableOptions::default(),
-            &|s, _| s.chars().count() as f32 * 8.0,
-        );
-        let pieces = &g.rows[0].cells[0].lines;
-        assert!(pieces.len() > 1);
-        let rebuilt = pieces
-            .iter()
-            .map(|r| &source[r.clone()])
-            .collect::<String>();
-        assert_eq!(rebuilt, source);
+    fn a_line_limit_widens_columns_then_overflows() {
+        let limit = |available, max_lines| lay(WIDE, available, TableOptions { max_lines, ..Default::default() });
+        let free = limit(220.0, None);
+        let capped = limit(220.0, Some(2));
+        let lines = |g: &Geometry| (g.rows[1].cells[1].height / 18.0).round() as usize;
+        assert!(lines(&free) > 2);
+        assert_eq!(lines(&capped), 2);
+        assert!(capped.overflow);
     }
 
     #[test]
-    fn long_cell_wrapping_uses_sublinear_text_measurements() {
-        use std::cell::Cell;
+    fn the_font_shrinks_before_a_table_overflows() {
+        let options = |min_font| TableOptions { max_lines: Some(2), min_font, ..Default::default() };
+        let g = lay(WIDE, 220.0, options(Some(6.0)));
+        assert!(g.font < 12.0 && g.font >= 6.0 && !g.overflow, "{} {}", g.font, g.overflow);
+        // The largest size that fits is the one kept.
+        let g = lay(WIDE, 60.0, options(Some(11.0)));
+        assert!(g.font == 11.0 && g.overflow);
+    }
 
-        let source = "x".repeat(1024);
-        let rows = vec![vec![0..source.len()]];
-        let calls = Cell::new(0);
-        let measure = |value: &str, _font: f32| {
-            calls.set(calls.get() + 1);
-            value.chars().count() as f32
+    #[test]
+    fn paper_never_overflows() {
+        let long = "x".repeat(300);
+        let source = format!("| {long} | {long} | short |\n|---|---|---|");
+        let options = TableOptions { force_fit: true, ..Default::default() };
+        let g = lay(&source, 200.0, options);
+        assert!(!g.overflow && g.width <= 200.5, "{}", g.width);
+    }
+
+    #[test]
+    fn cells_map_back_to_the_source() {
+        let source = "| Clé | Donnée |\n|:-:|--:|\n| été  |   |\n|x|y|";
+        let g = lay(source, 400.0, TableOptions::default());
+        let text = |r: usize, c: usize| &source[g.rows[r].cells[c].bytes.clone()];
+        assert_eq!((text(0, 0), text(0, 1)), ("Clé", "Donnée"));
+        assert_eq!((text(1, 0), text(1, 1)), ("été ", ""));
+        assert_eq!((text(2, 0), text(2, 1)), ("x", "y"));
+        for cell in g.rows.iter().flat_map(|r| &r.cells) {
+            let by_char: String = source.chars().skip(cell.chars.start).take(cell.chars.len()).collect();
+            assert_eq!(by_char, source[cell.bytes.clone()]);
+        }
+        assert_eq!(g.aligns, [Align::Center, Align::Max]);
+    }
+
+    #[test]
+    fn only_changed_tables_are_laid_out_again() {
+        let table = |s: &str| format!("| a | b |\n|---|---|\n| {s} | d |\n\n");
+        let mut cache = Cache::default();
+        let measure = Mono::default();
+        let mut run = |text: &str| {
+            let before = measure.0.get();
+            let blocks = cache.blocks(text, &markdown::lines(text), setup(300.0, TableOptions::default()), &measure);
+            (blocks, measure.0.get() - before)
         };
-        let geometry = layout_table(
-            &source,
-            &rows,
-            64.0,
-            12.0,
-            18.0,
-            TableOptions::default(),
-            &measure,
-        );
+        let (one, first) = run(&(table("one") + &table("two")));
+        assert!(first > 0);
+        let (two, second) = run(&(String::from("typed above\n\n") + &table("one") + &table("two")));
+        assert_eq!(second, 0);
+        assert!(Arc::ptr_eq(&one[1].geometry, &two[1].geometry));
+        assert_eq!(two[0].start_char, 13);
+        let (_, third) = run(&(table("one") + &table("changed")));
+        assert_eq!(third, first / 2);
+    }
 
-        assert_eq!(geometry.rows[0].cells[0].lines.len(), 16);
-        assert!(calls.get() < 200, "unexpectedly many measurements: {}", calls.get());
+    #[test]
+    fn cell_text_cannot_break_the_table() {
+        assert_eq!(clean_cell("a|b", 2), ("a\\|b".into(), 3));
+        assert_eq!(clean_cell("a\\|b", 4), ("a\\|b".into(), 4));
+        assert_eq!(clean_cell("one\r\ntwo\nthree", 9), ("one two three".into(), 8));
+        assert_eq!(clean_cell("end\\", 4), ("end\\ ".into(), 4));
     }
 }

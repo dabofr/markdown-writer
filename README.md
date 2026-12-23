@@ -12,7 +12,7 @@ A desktop Markdown editor written in Rust, built on [egui](https://github.com/em
   - **Reading**: the finished page, read-only.
 - **Formatting**: bold, italic, strikethrough, inline code, links, headings 1–4, bulleted, numbered and to-do lists, quotes, code blocks and divider lines.
 - **Lists that behave like a word processor**: Enter continues a list and ends it on an empty item. Tab and Shift+Tab nest and un-nest items. Clicking a check box ticks a to-do item.
-- **Tables**: insert a table, Tab between cells, Enter adds a row, and the Insert menu adds rows and columns. Wide tables can be scaled down to fit the page from the View menu.
+- **Tables**: insert a table and type in its cells. Text wraps inside each cell, columns share the page width, and the `:-:` alignments are followed. Tab, Shift+Tab and the arrow keys move between cells, Enter adds a row (or leaves the table from an empty last row), and the Insert menu adds and deletes rows and columns. The View menu can limit the lines per cell and set a smallest font size; a table that still doesn't fit scrolls sideways. In the PDF, tables always fit the page.
 - **Pictures**: insert PNG, JPEG or GIF images, which are shown inline.
 - **Find and replace**: a find bar above the page highlights every match as you type and counts them. It can match case or whole words only, and replaces one match at a time or all of them. It searches the current tab.
 - **Undo and redo**: takes back any change, typed or made with the toolbar, menus, list keys or find and replace. Typing is undone a word at a time. Each tab has its own history.
@@ -22,7 +22,8 @@ A desktop Markdown editor written in Rust, built on [egui](https://github.com/em
   - **Web page**: a self-contained HTML file.
 - **Appearance**: light and dark themes, sans-serif (default) or serif font, and a text size from 12 to 26. Proper bold and italic faces are loaded from the system fonts (Georgia and similar on macOS and Windows, DejaVu or Liberation on Linux). If none are found, egui's built-in font is used.
 - **Tabs**: open several documents at once, each in its own tab with its own cursor, undo history and scroll position. Opening a Markdown file while the app is running sends it to the existing window; a file that's already open switches to its tab. A dot marks a tab with unsaved changes. Middle-click or × closes a tab, and quitting asks about each unsaved document in turn.
-- **Files**: New, Open (several files at once), Save, Save As, a recent documents list (the last 10), drag-and-drop to open, and a warning before unsaved changes are lost.
+- **Files**: Windows line endings are kept as found, and older (Windows-1252 or UTF-16) files are read with their accents and saved as UTF-8. New, Open (several files at once), Save, Save As, a recent documents list (the last 10), drag-and-drop to open, and a warning before unsaved changes are lost.
+- **Automatic saving** (off by default; File menu): writes an edited file two seconds after you stop typing, at least every ten seconds while you type, and when you leave the window, close the tab or quit. A new document has to be saved once first, to choose its file. If another program changed, moved or deleted the file in the meantime, it is not overwritten: the status bar says so, and saving it yourself keeps your version.
 
 ## Building and running
 
@@ -74,7 +75,13 @@ The screenshot and export options are used for testing. They don't change the re
 cargo test
 ```
 
-Unit tests cover the editing operations in `edit.rs`, finding and replacing in `find.rs`, undo and redo in `history.rs`, and the recent documents list.
+Unit tests cover each module. The tests in `app_tests.rs` drive the whole app without a window: real key presses in, document text out. One of them types at random and checks that nothing crashes; `MDW_FUZZ=60 cargo test random` makes it run longer.
+
+To time opening, redrawing and typing in documents of several sizes:
+
+```sh
+cargo test --release bench -- --ignored --nocapture
+```
 
 ## Keyboard shortcuts
 
@@ -119,6 +126,9 @@ On macOS the menus are in the menu bar at the top of the screen, as in other Mac
 | [`src/app.rs`](src/app.rs) | The application: in-window menus (Windows and Linux), toolbar, tabs, find bar, outline, status bar, editor page, dialogs, file handling, shortcuts |
 | [`src/markdown.rs`](src/markdown.rs) | A small, forgiving Markdown parser: classifies lines and inline spans, builds the outline and word counts, and exports HTML |
 | [`src/style.rs`](src/style.rs) | Turns Markdown into styled egui text and the shapes drawn around it (bullets, check boxes, quote bars, table grids, pictures). The screen and the PDF use the same layout. |
+| [`src/table.rs`](src/table.rs) | Column widths, wrapped cells and row heights of tables |
+| [`src/page.rs`](src/page.rs) | Remembers the lines, outline, layout and search matches of a document until its text changes |
+| [`src/textfile.rs`](src/textfile.rs) | Reads and writes text files: line endings and older encodings |
 | [`src/edit.rs`](src/edit.rs) | Text editing operations: wrap and unwrap formatting, block changes, list and table behaviour, Backspace and Delete that understand hidden symbols |
 | [`src/macmenu.rs`](src/macmenu.rs) | The native macOS menu bar (built with `muda`) |
 | [`src/macopen.rs`](src/macopen.rs) | Receives documents opened from Finder on macOS |

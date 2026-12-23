@@ -10,6 +10,8 @@ const LIMIT: usize = 1000;
 /// A pause in typing this long (seconds) starts a new step.
 const PAUSE: f64 = 1.5;
 
+use std::collections::VecDeque;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snap {
     pub text: String,
@@ -23,9 +25,44 @@ enum Typing {
     Delete,
 }
 
+/// One change: at byte `at`, `old` became `new`. Keeping only what changed,
+/// rather than the whole document each time, keeps long sessions light.
+#[derive(Clone, Debug)]
+struct Step {
+    at: usize,
+    old: String,
+    new: String,
+    /// The selection before and after.
+    before: (usize, usize),
+    after: (usize, usize),
+}
+
+impl Step {
+    fn between(a: &Snap, b: &Snap) -> Self {
+        let (at, a_end, b_end) = changed(&a.text, &b.text);
+        Self {
+            at,
+            old: a.text[at..a_end].to_string(),
+            new: b.text[at..b_end].to_string(),
+            before: a.sel,
+            after: b.sel,
+        }
+    }
+
+    fn revert(&self, snap: &mut Snap) {
+        snap.text.replace_range(self.at..self.at + self.new.len(), &self.old);
+        snap.sel = self.before;
+    }
+
+    fn apply(&self, snap: &mut Snap) {
+        snap.text.replace_range(self.at..self.at + self.old.len(), &self.new);
+        snap.sel = self.after;
+    }
+}
+
 pub struct History {
-    undo: Vec<Snap>,
-    redo: Vec<Snap>,
+    undo: VecDeque<Step>,
+    redo: Vec<Step>,
     /// The document as last seen.
     now: Snap,
     /// The step being typed into, which more typing can join.
@@ -36,7 +73,7 @@ pub struct History {
 impl History {
     pub fn new(text: &str) -> Self {
         Self {
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
             now: Snap { text: text.to_string(), sel: (0, 0) },
             typing: None,
@@ -52,8 +89,9 @@ impl History {
         !self.redo.is_empty()
     }
 
-    /// Record the document as it is now. Call once a frame.
-    pub fn observe(&mut self, text: &str, sel: (usize, usize), time: f64) {
+    /// Record the document as it is now. Call once a frame. Returns whether
+    /// the text has changed.
+    pub fn observe(&mut self, text: &str, sel: (usize, usize), time: f64) -> bool {
         if text == self.now.text {
             // Only the cursor moved: remember it, so undo puts it back, and
             // let the next letter start a new step.
@@ -61,7 +99,7 @@ impl History {
                 self.now.sel = sel;
                 self.typing = None;
             }
-            return;
+            return false;
         }
         let kind = typing(&self.now.text, text);
         let joins = match (self.typing, kind) {
@@ -74,62 +112,70 @@ impl History {
             _ => false,
         };
         let next = Snap { text: text.to_string(), sel };
-        let before = std::mem::replace(&mut self.now, next);
-        if !joins {
-            self.undo.push(before);
-            if self.undo.len() > LIMIT {
-                self.undo.remove(0);
+        let mut before = std::mem::replace(&mut self.now, next);
+        if joins {
+            // Merge with the step being typed: start again from where it began.
+            if let Some(step) = self.undo.pop_back() {
+                step.revert(&mut before);
             }
+        }
+        self.undo.push_back(Step::between(&before, &self.now));
+        if self.undo.len() > LIMIT {
+            self.undo.pop_front();
         }
         self.redo.clear();
         self.typing = kind;
         self.last_edit = time;
+        true
     }
 
     /// Step back. Returns the document to show.
     pub fn undo(&mut self) -> Option<Snap> {
-        let prev = self.undo.pop()?;
-        self.redo.push(std::mem::replace(&mut self.now, prev.clone()));
+        let step = self.undo.pop_back()?;
+        step.revert(&mut self.now);
+        self.redo.push(step);
         self.typing = None;
-        Some(prev)
+        Some(self.now.clone())
     }
 
     /// Step forward again after an undo.
     pub fn redo(&mut self) -> Option<Snap> {
-        let next = self.redo.pop()?;
-        self.undo.push(std::mem::replace(&mut self.now, next.clone()));
+        let step = self.redo.pop()?;
+        step.apply(&mut self.now);
+        self.undo.push_back(step);
         self.typing = None;
-        Some(next)
+        Some(self.now.clone())
     }
+}
+
+/// The part that differs between two texts: where it starts, and where it
+/// ends in each.
+fn changed(a: &str, b: &str) -> (usize, usize, usize) {
+    let mut pre = common(a.as_bytes().iter(), b.as_bytes().iter());
+    while !a.is_char_boundary(pre) || !b.is_char_boundary(pre) {
+        pre -= 1;
+    }
+    let mut suf = common(a.as_bytes()[pre..].iter().rev(), b.as_bytes()[pre..].iter().rev());
+    while !a.is_char_boundary(a.len() - suf) || !b.is_char_boundary(b.len() - suf) {
+        suf -= 1;
+    }
+    (pre, a.len() - suf, b.len() - suf)
+}
+
+fn common<'a>(a: impl Iterator<Item = &'a u8>, b: impl Iterator<Item = &'a u8>) -> usize {
+    a.zip(b).take_while(|(x, y)| x == y).count()
 }
 
 /// Whether going from `a` to `b` is one letter typed or deleted.
 fn typing(a: &str, b: &str) -> Option<Typing> {
-    let pre = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
-    let (a, b) = (&a[floor(a, pre)..], &b[floor(b, pre)..]);
-    let suf = a.bytes().rev().zip(b.bytes().rev()).take_while(|(x, y)| x == y).count();
-    let suf = suf.min(a.len()).min(b.len());
-    let (a, b) = (&a[..ceil(a, a.len() - suf)], &b[..ceil(b, b.len() - suf)]);
+    let (at, a_end, b_end) = changed(a, b);
+    let (a, b) = (&a[at..a_end], &b[at..b_end]);
     let one = |s: &str| s.chars().count() == 1;
     match (a.is_empty(), b.is_empty()) {
         (true, false) if one(b) => Some(Typing::Insert { space: b.chars().all(char::is_whitespace) }),
         (false, true) if one(a) => Some(Typing::Delete),
         _ => None,
     }
-}
-
-fn floor(s: &str, mut i: usize) -> usize {
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn ceil(s: &str, mut i: usize) -> usize {
-    while !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 #[cfg(test)]
@@ -199,5 +245,26 @@ mod tests {
         assert!(matches!(typing("naïve", "nave"), Some(Typing::Delete)));
         assert!(typing("é", "è").is_none());
         assert!(typing("ab", "a\n- ").is_none());
+    }
+
+    #[test]
+    fn steps_keep_only_what_changed() {
+        let big = "é".repeat(50_000);
+        let mut h = History::new(&big);
+        let mut t = 0.0;
+        for i in 1..=50 {
+            t += 10.0;
+            h.observe(&format!("{big}{}", "x".repeat(i)), (0, 0), t);
+        }
+        let kept: usize = h.undo.iter().map(|s| s.old.len() + s.new.len()).sum();
+        assert_eq!(kept, 50);
+        for _ in 0..50 {
+            h.undo().unwrap();
+        }
+        assert_eq!(h.now.text, big);
+        for _ in 0..50 {
+            h.redo().unwrap();
+        }
+        assert_eq!(h.now.text.len(), big.len() + 50);
     }
 }

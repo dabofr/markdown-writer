@@ -11,11 +11,13 @@ mod macmenu;
 #[cfg(target_os = "macos")]
 mod macopen;
 mod markdown;
+mod page;
 mod pdf;
 mod recent;
 mod settings;
 mod style;
 mod table;
+mod textfile;
 
 use std::path::PathBuf;
 

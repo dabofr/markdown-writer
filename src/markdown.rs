@@ -61,7 +61,9 @@ fn is_rule(t: &str) -> bool {
 pub fn classify(line: &str, in_code: bool) -> (LineKind, usize, usize) {
     let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
     let rest = &line[indent..];
-    let is_fence = indent <= 3 && (rest.starts_with("```") || rest.starts_with("~~~"));
+    // "```like this```" is inline code, not the start of a block.
+    let is_fence = indent <= 3
+        && (rest.starts_with("~~~") || (rest.starts_with("```") && (in_code || !rest.trim_start_matches('`').contains('`'))));
     if in_code {
         return if is_fence {
             (LineKind::Fence, indent, line.len())
@@ -113,22 +115,28 @@ pub fn classify(line: &str, in_code: bool) -> (LineKind, usize, usize) {
         let sp = if rest[1..].starts_with(' ') { 1 } else { 0 };
         return (LineKind::Quote, indent, indent + 1 + sp);
     }
-    if indent <= 3 && rest.starts_with('|') {
-        return (LineKind::Table, indent, indent);
-    }
     (LineKind::Paragraph, indent, indent)
 }
 
 /// Split the whole document into classified lines.
 pub fn lines(text: &str) -> Vec<LineInfo> {
     let mut out = Vec::new();
-    let mut in_code = false;
+    // The symbol and length of the fence that opened the current code block.
+    let mut fence: Option<(u8, usize)> = None;
     let mut byte = 0;
     let mut chr = 0;
     for raw in text.split('\n') {
-        let (kind, indent, content_start) = classify(raw, in_code);
+        let (mut kind, mut indent, mut content_start) = classify(raw, fence.is_some());
         if kind == LineKind::Fence {
-            in_code = !in_code;
+            let marks = &raw[indent..];
+            let symbol = marks.as_bytes()[0];
+            let len = count_leading(marks, symbol);
+            match fence {
+                None => fence = Some((symbol, len)),
+                // Only a bare fence of the same symbol, at least as long, closes the block.
+                Some((s, n)) if s == symbol && len >= n && marks[len..].trim().is_empty() => fence = None,
+                Some(_) => (kind, indent, content_start) = (LineKind::Code, 0, 0),
+            }
         }
         let char_len = raw.chars().count();
         out.push(LineInfo {
@@ -148,15 +156,18 @@ pub fn lines(text: &str) -> Vec<LineInfo> {
         let next = &text[out[i + 1].range.clone()];
         if !matches!(out[i].kind, LineKind::Code | LineKind::Fence)
             && !matches!(out[i + 1].kind, LineKind::Code | LineKind::Fence)
-            && !pipe_positions(current).is_empty()
+            && has_pipe(current)
+            // A lone "---" under a line with a bar in it is a divider line.
+            && has_pipe(next)
             && is_table_divider(next)
+            && table_cell_ranges(current).len() == table_cell_ranges(next).len()
         {
             out[i].kind = LineKind::Table;
             out[i + 1].kind = LineKind::Table;
             i += 2;
             while i < out.len()
                 && !matches!(out[i].kind, LineKind::Code | LineKind::Fence)
-                && !pipe_positions(&text[out[i].range.clone()]).is_empty()
+                && has_pipe(&text[out[i].range.clone()])
             {
                 out[i].kind = LineKind::Table;
                 i += 1;
@@ -238,6 +249,85 @@ fn is_ws(b: u8) -> bool {
     b == b' ' || b == b'\t'
 }
 
+/// For the `[` at `open`: where its label ends (the matching `]`) and where the
+/// address after it ends (the matching `)`). Brackets and parentheses nest, so
+/// `[a] and [b](c_(d))` is one link, "b", to "c_(d)".
+fn link_parts(b: &[u8], open: usize, end: usize) -> Option<(usize, usize)> {
+    let mut depth = 0;
+    let mut i = open;
+    let close = loop {
+        if i >= end {
+            return None;
+        }
+        match b[i] {
+            b'\\' => i += 1,
+            b'`' => {
+                let run = b[i..end].iter().take_while(|&&x| x == b'`').count();
+                i = find_from(b, i + run, end, &b[i..i + run]).unwrap_or(i) + run - 1;
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    };
+    if close + 1 >= end || b[close + 1] != b'(' {
+        return None;
+    }
+    let mut depth = 0;
+    let mut quoted = false;
+    let mut i = close + 1;
+    while i < end {
+        match b[i] {
+            b'\\' => i += 1,
+            b'"' => quoted = !quoted,
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((close, i));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // Not balanced: take the first one, as before.
+    find_from(b, close + 2, end, b")").map(|p| (close, p))
+}
+
+/// The address in the parentheses of a link, without its title.
+fn link_target(s: &str) -> String {
+    let s = s.trim();
+    match s.strip_prefix('<').and_then(|r| r.split_once('>')) {
+        Some((url, _)) => url.to_string(),
+        None => s.split_whitespace().next().unwrap_or("").to_string(),
+    }
+}
+
+/// Length of the web address at the start of `s`, without the punctuation of
+/// the sentence around it.
+fn address_len(s: &str) -> usize {
+    let mut len = s.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '|')).unwrap_or(s.len());
+    while let Some(last) = s[..len].chars().next_back() {
+        let extra = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~' | '»' | '"' | '\'' => true,
+            ')' => s[..len].matches(')').count() > s[..len].matches('(').count(),
+            _ => false,
+        };
+        if !extra {
+            break;
+        }
+        len -= last.len_utf8();
+    }
+    len
+}
+
 /// Find a closing emphasis delimiter run of exactly `n` copies of `c`.
 fn find_emph_close(b: &[u8], from: usize, end: usize, c: u8, n: usize) -> Option<usize> {
     let mut i = from;
@@ -312,32 +402,43 @@ fn inline_rec(s: &str, span: Range<usize>, flags: Flags, url: Option<String>, ou
         // links and images
         if (c == b'[' || (c == b'!' && i + 1 < end && b[i + 1] == b'[')) && !flags.link {
             let open = if c == b'!' { i + 1 } else { i };
-            if let Some(close_br) = find_from(b, open + 1, end, b"](") {
-                if let Some(close_par) = find_from(b, close_br + 2, end, b")") {
-                    let target = s[close_br + 2..close_par].trim().to_string();
-                    let target = target.split_whitespace().next().unwrap_or("").to_string();
-                    flush!(i);
-                    push(out, i..open + 1, SegKind::Marker, flags, &url);
-                    let mut f = flags;
-                    if c == b'!' {
-                        f.image = true;
-                    } else {
-                        f.link = true;
-                    }
-                    inline_rec(s, open + 1..close_br, f, Some(target.clone()), out);
-                    push(out, close_br..close_par + 1, SegKind::Marker, flags, &Some(target));
-                    i = close_par + 1;
-                    text_start = i;
-                    continue;
+            if let Some((close_br, close_par)) = link_parts(b, open, end) {
+                let target = link_target(&s[close_br + 2..close_par]);
+                flush!(i);
+                push(out, i..open + 1, SegKind::Marker, flags, &url);
+                let mut f = flags;
+                if c == b'!' {
+                    f.image = true;
+                } else {
+                    f.link = true;
                 }
+                inline_rec(s, open + 1..close_br, f, Some(target.clone()), out);
+                push(out, close_br..close_par + 1, SegKind::Marker, flags, &Some(target));
+                i = close_par + 1;
+                text_start = i;
+                continue;
+            }
+        }
+        // <https://web.address>
+        if c == b'<' && !flags.link && (s[i + 1..end].starts_with("http://") || s[i + 1..end].starts_with("https://")) {
+            let len = s[i + 1..end].find(|ch: char| ch.is_whitespace() || ch == '>').unwrap_or(end - i - 1);
+            let close = i + 1 + len;
+            if close < end && b[close] == b'>' {
+                flush!(i);
+                let target = Some(s[i + 1..close].to_string());
+                push(out, i..i + 1, SegKind::Marker, flags, &url);
+                push(out, i + 1..close, SegKind::Text, Flags { link: true, ..flags }, &target);
+                push(out, close..close + 1, SegKind::Marker, flags, &url);
+                i = close + 1;
+                text_start = i;
+                continue;
             }
         }
         // bare web addresses
         if c == b'h' && !flags.link && (i == span.start || is_ws(b[i - 1]) || b[i - 1] == b'(') {
             let rest = &s[i..end];
             if rest.starts_with("http://") || rest.starts_with("https://") {
-                let len = rest.find(|ch: char| ch.is_whitespace()).unwrap_or(rest.len());
-                let len = rest[..len].trim_end_matches(['.', ',', ')', ';', ':']).len();
+                let len = address_len(rest);
                 flush!(i);
                 let mut f = flags;
                 f.link = true;
@@ -408,6 +509,11 @@ fn inline_rec(s: &str, span: Range<usize>, flags: Flags, url: Option<String>, ou
 
 // ---------------------------------------------------------------- tables, pictures, links
 
+/// Is there a cell separator in this line?
+fn has_pipe(line: &str) -> bool {
+    line.contains('|') && !pipe_positions(line).is_empty()
+}
+
 /// Byte positions of the cell separators `|` in a table row (escaped `\|` skipped).
 pub fn pipe_positions(line: &str) -> Vec<usize> {
     let b = line.as_bytes();
@@ -462,20 +568,27 @@ pub fn link_at(text: &str, byte: usize) -> Option<(usize, usize, String, String)
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'[' && (i == 0 || b[i - 1] != b'!') {
-            if let Some(cb) = line[i + 1..].find("](").map(|p| i + 1 + p) {
-                if let Some(cp) = line[cb + 2..].find(')').map(|p| cb + 2 + p) {
-                    let (s, e) = (line_start + i, line_start + cp + 1);
-                    if byte >= s && byte <= e {
-                        return Some((s, e, line[i + 1..cb].to_string(), line[cb + 2..cp].trim().to_string()));
-                    }
-                    i = cp + 1;
-                    continue;
+            if let Some((cb, cp)) = link_parts(b, i, b.len()) {
+                let (s, e) = (line_start + i, line_start + cp + 1);
+                if byte >= s && byte <= e {
+                    return Some((s, e, line[i + 1..cb].to_string(), line[cb + 2..cp].trim().to_string()));
                 }
+                i = cp + 1;
+                continue;
             }
         }
         i += 1;
     }
     None
+}
+
+/// The address a click on this byte of a piece of text should open.
+pub fn url_at(content: &str, off: usize) -> Option<String> {
+    parse_inline(content)
+        .into_iter()
+        .find(|s| s.flags.link && s.range.contains(&off))
+        .and_then(|s| s.url)
+        .filter(|u| !u.is_empty())
 }
 
 /// Inline formatting at a byte position inside a line's content.
@@ -508,11 +621,9 @@ pub fn code_at(content: &str, off: usize) -> bool {
 
 // ---------------------------------------------------------------- statistics
 
-#[allow(dead_code)]
 pub struct Stats {
     pub words: usize,
     pub chars: usize,
-    pub lines: usize,
 }
 
 pub fn stats(text: &str) -> Stats {
@@ -522,21 +633,27 @@ pub fn stats(text: &str) -> Stats {
             .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
             .count(),
         chars: text.chars().count(),
-        lines: text.split('\n').count(),
+    }
+}
+
+/// A heading's text without the optional closing `##`. The `#` of "C#" stays.
+fn heading_text(content: &str) -> &str {
+    let t = content.trim();
+    let bare = t.trim_end_matches('#');
+    if bare.is_empty() || bare.ends_with([' ', '\t']) {
+        bare.trim_end()
+    } else {
+        t
     }
 }
 
 /// Headings in the document: (level, title, char index of line start).
-pub fn outline(text: &str) -> Vec<(u8, String, usize)> {
-    lines(text)
-        .into_iter()
+pub fn outline(text: &str, lines: &[LineInfo]) -> Vec<(u8, String, usize)> {
+    lines
+        .iter()
         .filter_map(|l| match l.kind {
             LineKind::Heading(n) => {
-                let t = text[l.range.start + l.content_start..l.range.end]
-                    .trim()
-                    .trim_end_matches('#')
-                    .trim();
-                let plain = plain_text(t);
+                let plain = plain_text(heading_text(&text[l.range.start + l.content_start..l.range.end]));
                 let cs = text[l.range.start..l.range.start + l.content_start.min(l.range.len())].chars().count();
                 Some((n, if plain.is_empty() { "(untitled)".into() } else { plain }, l.start_char + cs))
             }
@@ -572,16 +689,26 @@ fn esc(s: &str) -> String {
 
 pub fn inline_html(s: &str) -> String {
     let mut o = String::new();
+    // The description of the picture being read, which may be empty.
+    let mut alt: Option<String> = None;
     for seg in parse_inline(s) {
+        let piece = &s[seg.range.clone()];
         if seg.kind == SegKind::Marker {
+            if piece == "![" {
+                alt = Some(String::new());
+            } else if piece.starts_with("](") {
+                if let Some(alt) = alt.take() {
+                    let u = esc(seg.url.as_deref().unwrap_or(""));
+                    o.push_str(&format!("<img src=\"{u}\" alt=\"{}\">", esc(&alt)));
+                }
+            }
             continue;
         }
-        let t = esc(&s[seg.range.clone()]);
-        if seg.flags.image {
-            let u = esc(seg.url.as_deref().unwrap_or(""));
-            o.push_str(&format!("<img src=\"{u}\" alt=\"{t}\">"));
+        if let Some(alt) = &mut alt {
+            alt.push_str(piece);
             continue;
         }
+        let t = esc(piece);
         let mut piece = if seg.kind == SegKind::Code { format!("<code>{t}</code>") } else { t };
         if seg.flags.italic {
             piece = format!("<em>{piece}</em>");
@@ -621,19 +748,83 @@ pub fn table_cell_ranges(line: &str) -> Vec<Range<usize>> {
     cells
 }
 
-fn table_cells(line: &str) -> Vec<String> {
-    table_cell_ranges(line)
-        .into_iter()
-        .map(|r| line[r].trim().to_string())
+fn table_cells(line: &str) -> impl Iterator<Item = &str> {
+    table_cell_ranges(line).into_iter().map(|r| line[r].trim())
+}
+
+/// The alignment each column asks for with the colons of the `| :-: |` line.
+pub fn column_aligns(divider: &str) -> Vec<Option<&'static str>> {
+    table_cells(divider)
+        .map(|c| match (c.starts_with(':'), c.ends_with(':')) {
+            (true, true) => Some("center"),
+            (false, true) => Some("right"),
+            (true, false) => Some("left"),
+            (false, false) => None,
+        })
         .collect()
 }
 
+/// A line such as `| --- | :-: |`: dashes in every cell, with optional colons.
 pub fn is_table_divider(line: &str) -> bool {
-    let cells = table_cells(line);
-    !cells.is_empty()
-        && cells
-            .iter()
-            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+    line.contains('-')
+        && line.bytes().all(|b| matches!(b, b'-' | b':' | b'|' | b' ' | b'\t'))
+        && table_cells(line).all(|c| {
+            let dashes = c.strip_prefix(':').unwrap_or(c);
+            let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+            !dashes.is_empty() && dashes.bytes().all(|b| b == b'-')
+        })
+}
+
+/// Bulleted, numbered and to-do lines from `ls[i]` on, nested by their
+/// indentation. Returns the line after the list.
+fn list_html(text: &str, ls: &[LineInfo], mut i: usize, body: &mut String) -> usize {
+    let marker = |k: LineKind| matches!(k, LineKind::Bullet | LineKind::Task(_) | LineKind::Ordered);
+    // The lists that are open, outermost first: (indentation, tag).
+    let mut open: Vec<(usize, &str)> = Vec::new();
+    while i < ls.len() && marker(ls[i].kind) {
+        let l = &ls[i];
+        let raw = &text[l.range.clone()];
+        let tag = if l.kind == LineKind::Ordered { "ol" } else { "ul" };
+        while open.len() > 1 && l.indent < open[open.len() - 1].0 {
+            body.push_str(&format!("</li>\n</{}>\n", open.pop().map_or("", |o| o.1)));
+        }
+        let opens = match open.last().copied() {
+            // Two columns further in than the list around it: a nested list.
+            Some((indent, _)) if l.indent >= indent + 2 => true,
+            Some((_, t)) if t == tag => {
+                body.push_str("</li>\n");
+                false
+            }
+            // Same place, other kind of list.
+            Some((_, t)) => {
+                body.push_str(&format!("</li>\n</{t}>\n"));
+                open.pop();
+                true
+            }
+            None => true,
+        };
+        if opens {
+            open.push((l.indent, tag));
+            let number = raw[l.indent..].split(['.', ')']).next().and_then(|n| n.parse::<u64>().ok());
+            match number.filter(|n| tag == "ol" && *n != 1) {
+                Some(n) => body.push_str(&format!("\n<{tag} start=\"{n}\">\n")),
+                None => body.push_str(&format!("\n<{tag}>\n")),
+            }
+        }
+        let content = inline_html(&raw[l.content_start.min(raw.len())..]);
+        match l.kind {
+            LineKind::Task(done) => body.push_str(&format!(
+                "<li class=\"task\"><input type=\"checkbox\" disabled{}> {content}",
+                if done { " checked" } else { "" }
+            )),
+            _ => body.push_str(&format!("<li>{content}")),
+        }
+        i += 1;
+    }
+    for (_, tag) in open.iter().rev() {
+        body.push_str(&format!("</li>\n</{tag}>\n"));
+    }
+    i
 }
 
 pub fn to_html(text: &str, title: &str) -> String {
@@ -647,7 +838,7 @@ pub fn to_html(text: &str, title: &str) -> String {
         match l.kind {
             LineKind::Blank => i += 1,
             LineKind::Heading(n) => {
-                let c = content.trim().trim_end_matches('#').trim();
+                let c = heading_text(content);
                 body.push_str(&format!("<h{n}>{}</h{n}>\n", inline_html(c)));
                 i += 1;
             }
@@ -685,28 +876,7 @@ pub fn to_html(text: &str, title: &str) -> String {
                 body.push_str(&format!("<blockquote>\n{}</blockquote>\n", to_html_body(inner.trim_end())));
             }
             LineKind::Bullet | LineKind::Task(_) | LineKind::Ordered => {
-                let ordered = l.kind == LineKind::Ordered;
-                let tag = if ordered { "ol" } else { "ul" };
-                body.push_str(&format!("<{tag}>\n"));
-                while i < ls.len() {
-                    let li = &ls[i];
-                    let same = if ordered { li.kind == LineKind::Ordered } else { matches!(li.kind, LineKind::Bullet | LineKind::Task(_)) };
-                    if !same {
-                        break;
-                    }
-                    let r = &text[li.range.clone()];
-                    let c = inline_html(&r[li.content_start.min(r.len())..]);
-                    let pad = "  ".repeat(li.indent / 2);
-                    match li.kind {
-                        LineKind::Task(done) => body.push_str(&format!(
-                            "{pad}<li class=\"task\"><input type=\"checkbox\" disabled{}> {c}</li>\n",
-                            if done { " checked" } else { "" }
-                        )),
-                        _ => body.push_str(&format!("{pad}<li>{c}</li>\n")),
-                    }
-                    i += 1;
-                }
-                body.push_str(&format!("</{tag}>\n"));
+                i = list_html(text, &ls, i, &mut body);
             }
             LineKind::Table => {
                 let mut rows: Vec<&str> = Vec::new();
@@ -716,14 +886,19 @@ pub fn to_html(text: &str, title: &str) -> String {
                 }
                 body.push_str("<table>\n");
                 let has_head = rows.len() >= 2 && is_table_divider(rows[1]);
+                let aligns = if has_head { column_aligns(rows[1]) } else { Vec::new() };
                 for (ri, row) in rows.iter().enumerate() {
                     if has_head && ri == 1 {
                         continue;
                     }
                     let cell = if has_head && ri == 0 { "th" } else { "td" };
                     body.push_str("<tr>");
-                    for c in table_cells(row) {
-                        body.push_str(&format!("<{cell}>{}</{cell}>", inline_html(&c)));
+                    for (k, c) in table_cells(row).enumerate() {
+                        let align = match aligns.get(k) {
+                            Some(Some(a)) => format!(" style=\"text-align:{a}\""),
+                            _ => String::new(),
+                        };
+                        body.push_str(&format!("<{cell}{align}>{}</{cell}>", inline_html(c)));
                     }
                     body.push_str("</tr>\n");
                 }
@@ -807,10 +982,73 @@ mod tests {
         let text = "Name | Note\n--- | ---\nalpha | one \\| two\n";
         let ls = lines(text);
         assert!(ls.iter().take(3).all(|l| l.kind == LineKind::Table));
-        assert_eq!(table_cells("alpha | one \\| two"), ["alpha", "one \\| two"]);
+        assert!(table_cells("alpha | one \\| two").eq(["alpha", "one \\| two"]));
         assert!(is_table_divider("--- | ---"));
         let html = to_html(text, "test");
         assert!(html.contains("<tr><th>Name</th><th>Note</th></tr>"));
         assert!(html.contains("<tr><td>alpha</td><td>one | two</td></tr>"));
+    }
+
+    #[test]
+    fn a_rule_under_text_with_a_bar_is_not_a_table() {
+        let ls = lines("yes | no\n---\nmore");
+        assert_eq!(ls[0].kind, LineKind::Paragraph);
+        assert_eq!(ls[1].kind, LineKind::Rule);
+        assert!(!is_table_divider("| : | - |"));
+    }
+
+    #[test]
+    fn code_blocks_end_at_their_own_fence() {
+        let kinds = |t: &str| lines(t).iter().map(|l| l.kind).collect::<Vec<_>>();
+        use LineKind::{Code, Fence, Paragraph};
+        assert_eq!(kinds("````\n```\n~~~\n````\nx"), [Fence, Code, Code, Fence, Paragraph]);
+        assert_eq!(kinds("```\n```rust\n```\nx"), [Fence, Code, Fence, Paragraph]);
+        assert_eq!(kinds("```inline```\nx"), [Paragraph, Paragraph]);
+    }
+
+    fn links(s: &str) -> Vec<(String, String)> {
+        parse_inline(s)
+            .into_iter()
+            .filter(|g| g.flags.link && g.kind == SegKind::Text)
+            .map(|g| (s[g.range].to_string(), g.url.unwrap_or_default()))
+            .collect()
+    }
+
+    #[test]
+    fn links_match_their_own_brackets() {
+        let wiki = "https://fr.wikipedia.org/wiki/Python_(langage)";
+        let one = |s: &str, label: &str, url: &str| assert_eq!(links(s), [(label.to_string(), url.to_string())], "{s}");
+        one("see [note] then [this](http://x.y)", "this", "http://x.y");
+        one(&format!("[wiki]({wiki}) end"), "wiki", wiki);
+        one(&format!("({wiki})."), wiki, wiki);
+        one("<https://x.y/z>", "https://x.y/z", "https://x.y/z");
+        one("[a](http://x.y \"a (title)\")", "a", "http://x.y");
+        assert_eq!(url_at("go to https://x.y now", 8).as_deref(), Some("https://x.y"));
+        assert_eq!(url_at("go to https://x.y now", 1), None);
+        assert_eq!(link_at(&format!("[wiki]({wiki})"), 3).unwrap().3, wiki);
+    }
+
+    #[test]
+    fn headings_keep_a_sharp_that_is_part_of_the_text() {
+        let t = "# C#\n## Two ##\n";
+        let titles: Vec<String> = outline(t, &lines(t)).into_iter().map(|h| h.1).collect();
+        assert_eq!(titles, ["C#", "Two"]);
+    }
+
+    #[test]
+    fn html_lists_nest() {
+        let html = to_html("- a\n  1. b\n  2. c\n- d\n\n3. e", "");
+        let flat: String = html[html.find("<body>").unwrap()..].split('\n').collect();
+        assert!(
+            flat.contains("<ul><li>a<ol><li>b</li><li>c</li></ol></li><li>d</li></ul><ol start=\"3\"><li>e</li></ol>"),
+            "{flat}"
+        );
+    }
+
+    #[test]
+    fn html_keeps_pictures_without_a_description_and_column_alignment() {
+        assert_eq!(inline_html("![](a.png) ![**b** c](d.png)"), "<img src=\"a.png\" alt=\"\"> <img src=\"d.png\" alt=\"b c\">");
+        let html = to_html("| a | b |\n|:-:|--:|\n| c | d |", "");
+        assert!(html.contains("<td style=\"text-align:center\">c</td><td style=\"text-align:right\">d</td>"));
     }
 }

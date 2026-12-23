@@ -4,7 +4,7 @@
 
 use crate::fonts;
 use crate::style::{Deco, Decos};
-use eframe::egui::{Color32, ColorImage, FontFamily, Galley, Pos2, Rect};
+use eframe::egui::{text::LayoutJob, Color32, ColorImage, FontFamily, Galley, Pos2, Rect};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -274,46 +274,49 @@ fn pdf_text(s: &str) -> String {
     h
 }
 
-/// Write the laid-out document as a PDF file's bytes.
+/// Index of the section a byte of the text belongs to.
+fn section_of(job: &LayoutJob, byte: usize) -> usize {
+    job.sections.partition_point(|s| usize::from(s.byte_range.end) <= byte).min(job.sections.len().saturating_sub(1))
+}
+
+/// Write the laid-out document as a PDF file's bytes. `texts` holds the page
+/// itself, then the text of each table cell with its place on the page.
 pub fn render(
-    galley: &Galley,
+    texts: &[(Arc<Galley>, Pos2)],
     decos: &Decos,
     images: &HashMap<String, Arc<ColorImage>>,
     title: &str,
     footer_color: Color32,
     scale: f32,
 ) -> Vec<u8> {
-    let job = &galley.job;
-    let text = &job.text;
-    // Byte offset of every char, and the section index for each char.
-    let char_bytes: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
-    let section_of = |byte: usize| -> usize {
-        match job.sections.binary_search_by(|s| {
-            if byte < usize::from(s.byte_range.start) {
-                std::cmp::Ordering::Greater
-            } else if byte >= usize::from(s.byte_range.end) {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        }) {
-            Ok(i) => i,
-            Err(i) => i.min(job.sections.len().saturating_sub(1)),
-        }
-    };
+    let Some((page, _)) = texts.first() else { return Vec::new() };
+    // Byte offset of every character of each text.
+    let char_bytes: Vec<Vec<usize>> = texts.iter().map(|(g, _)| g.job.text.char_indices().map(|(b, _)| b).collect()).collect();
 
     // ---- split rows into pages (in layout units)
     let ch = content_height() / scale;
     let mut page_tops = vec![0.0f32];
-    for pr in &galley.rows {
-        let top = pr.pos.y;
-        let bottom = pr.pos.y + pr.row.size.y;
-        let cur = *page_tops.last().unwrap();
+    let mut rows: Vec<(f32, f32)> = Vec::new();
+    for pr in &page.rows {
+        let (top, bottom) = (pr.pos.y, pr.pos.y + pr.row.size.y);
+        if bottom - top <= ch {
+            rows.push((top, bottom));
+            continue;
+        }
+        // A table row taller than a page breaks between the lines of its longest cell.
+        let inside = |(_, at): &&(Arc<Galley>, Pos2)| at.y >= top && at.y < bottom;
+        match texts[1..].iter().filter(inside).max_by_key(|(g, _)| g.rows.len()) {
+            Some((g, at)) => rows.extend(g.rows.iter().map(|r| (at.y + r.min_y(), at.y + r.max_y()))),
+            None => rows.push((top, bottom)),
+        }
+    }
+    for (top, bottom) in rows {
+        let cur = page_tops[page_tops.len() - 1];
         if bottom - cur > ch && top > cur {
             page_tops.push(top);
         }
     }
-    let doc_bottom = galley.rows.last().map(|r| r.pos.y + r.row.size.y).unwrap_or(0.0);
+    let doc_bottom = page.rows.last().map(|r| r.pos.y + r.row.size.y).unwrap_or(0.0);
 
     // ---- images used
     let mut image_names: HashMap<String, usize> = HashMap::new();
@@ -357,64 +360,67 @@ pub fn render(
         let mut txt = String::from("BT\n");
         let mut cur_font: Option<(usize, u32)> = None;
         let mut cur_color: Option<Color32> = None;
-        let mut ci = 0usize;
-        for pr in &galley.rows {
-            let row_top = pr.pos.y;
-            let count = pr.row.glyphs.len() + pr.ends_with_newline as usize;
-            if row_top < top || row_top >= bottom {
+        for ((galley, at), char_bytes) in texts.iter().zip(&char_bytes) {
+            let job = &galley.job;
+            let mut ci = 0usize;
+            for pr in &galley.rows {
+                let row_top = at.y + pr.pos.y;
+                let count = pr.row.glyphs.len() + pr.ends_with_newline as usize;
+                if row_top < top || row_top >= bottom {
+                    ci += count;
+                    continue;
+                }
+                for (gi, g) in pr.row.glyphs.iter().enumerate() {
+                    let c_index = ci + gi;
+                    let Some(&byte) = char_bytes.get(c_index) else { continue };
+                    let sec = &job.sections[section_of(job, byte)];
+                    let f = &sec.format;
+                    if f.color.a() == 0 {
+                        continue;
+                    }
+                    let x = at.x + pr.pos.x + g.pos.x;
+                    let base = row_top + g.pos.y;
+                    if f.background.a() > 0 {
+                        let r = Rect::from_min_max(
+                            Pos2::new(x - f.expand_bg, base - g.font_ascent - f.expand_bg),
+                            Pos2::new(x + g.advance_width + f.expand_bg, base - g.font_ascent + g.font_height + f.expand_bg),
+                        );
+                        bg.push_str(&fill_color(f.background));
+                        bg.push_str(&rounded_rect_path(&pg, r, 0.0));
+                        bg.push_str("f\n");
+                    }
+                    if f.strikethrough.width > 0.0 {
+                        let y = base - g.font_height * 0.3;
+                        lines_out.push_str(&stroke_color(f.strikethrough.color));
+                        let _ = writeln!(
+                            lines_out,
+                            "{} w {} {} m {} {} l S",
+                            n(pg.len(f.strikethrough.width)),
+                            n(pg.x(x)),
+                            n(pg.y(y)),
+                            n(pg.x(x + g.advance_width)),
+                            n(pg.y(y))
+                        );
+                    }
+                    if g.chr.is_whitespace() {
+                        continue;
+                    }
+                    let Some((fi, gid)) = book.glyph(&f.font_id.family, g.chr) else { continue };
+                    let size = pg.len(f.font_id.size);
+                    let key = (fi, size.to_bits());
+                    if cur_font != Some(key) {
+                        let _ = writeln!(txt, "/F{} {} Tf", fi, n(size));
+                        cur_font = Some(key);
+                    }
+                    if cur_color != Some(f.color) {
+                        txt.push_str(&fill_color(f.color));
+                        cur_color = Some(f.color);
+                    }
+                    let skew = if f.italics { 0.2 } else { 0.0 };
+                    let _ = writeln!(txt, "1 0 {} 1 {} {} Tm <{:04X}> Tj", n(skew), n(pg.x(x)), n(pg.y(base)), gid);
+                }
                 ci += count;
-                continue;
             }
-            for (gi, g) in pr.row.glyphs.iter().enumerate() {
-                let c_index = ci + gi;
-                let Some(&byte) = char_bytes.get(c_index) else { continue };
-                let sec = &job.sections[section_of(byte)];
-                let f = &sec.format;
-                if f.color.a() == 0 {
-                    continue;
-                }
-                let x = pr.pos.x + g.pos.x;
-                let base = pr.pos.y + g.pos.y;
-                if f.background.a() > 0 {
-                    let r = Rect::from_min_max(
-                        Pos2::new(x - f.expand_bg, base - g.font_ascent - f.expand_bg),
-                        Pos2::new(x + g.advance_width + f.expand_bg, base - g.font_ascent + g.font_height + f.expand_bg),
-                    );
-                    bg.push_str(&fill_color(f.background));
-                    bg.push_str(&rounded_rect_path(&pg, r, 0.0));
-                    bg.push_str("f\n");
-                }
-                if f.strikethrough.width > 0.0 {
-                    let y = base - g.font_height * 0.3;
-                    lines_out.push_str(&stroke_color(f.strikethrough.color));
-                    let _ = writeln!(
-                        lines_out,
-                        "{} w {} {} m {} {} l S",
-                        n(pg.len(f.strikethrough.width)),
-                        n(pg.x(x)),
-                        n(pg.y(y)),
-                        n(pg.x(x + g.advance_width)),
-                        n(pg.y(y))
-                    );
-                }
-                if g.chr.is_whitespace() {
-                    continue;
-                }
-                let Some((fi, gid)) = book.glyph(&f.font_id.family, g.chr) else { continue };
-                let size = pg.len(f.font_id.size);
-                let key = (fi, size.to_bits());
-                if cur_font != Some(key) {
-                    let _ = writeln!(txt, "/F{} {} Tf", fi, n(size));
-                    cur_font = Some(key);
-                }
-                if cur_color != Some(f.color) {
-                    txt.push_str(&fill_color(f.color));
-                    cur_color = Some(f.color);
-                }
-                let skew = if f.italics { 0.2 } else { 0.0 };
-                let _ = writeln!(txt, "1 0 {} 1 {} {} Tm <{:04X}> Tj", n(skew), n(pg.x(x)), n(pg.y(base)), gid);
-            }
-            ci += count;
         }
         txt.push_str("ET\n");
         out.push_str(&bg);

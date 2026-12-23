@@ -7,6 +7,7 @@
 
 use crate::edit::Block;
 use crate::fonts::Face;
+use crate::settings::PageMargins;
 use crate::style::Mode;
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
@@ -23,6 +24,7 @@ pub enum Command {
     CloseTab,
     Save,
     SaveAs,
+    Autosave,
     ExportPdf,
     ExportHtml,
     Quit,
@@ -46,6 +48,8 @@ pub enum Command {
     Table,
     TableRow,
     TableColumn,
+    DeleteTableRow,
+    DeleteTableColumn,
     CodeBlock,
     Divider,
     View(Mode),
@@ -57,6 +61,7 @@ pub enum Command {
     MinTableFontEnabled,
     MinTableFont(u8),
     Font(Face),
+    Margins(PageMargins),
     Bigger,
     Smaller,
     NextTab,
@@ -69,6 +74,8 @@ pub struct State<'a> {
     pub outline: bool,
     pub dark: bool,
     pub line_numbers: bool,
+    pub autosave: bool,
+    pub margins: PageMargins,
     pub max_table_lines_enabled: bool,
     pub max_table_lines: u8,
     pub min_table_font_enabled: bool,
@@ -116,6 +123,8 @@ pub struct MacMenu {
     outline: CheckMenuItem,
     dark: CheckMenuItem,
     line_numbers: CheckMenuItem,
+    autosave: CheckMenuItem,
+    margins: Vec<(PageMargins, CheckMenuItem)>,
     max_table_lines_enabled: CheckMenuItem,
     max_table_lines: Vec<(u8, CheckMenuItem)>,
     min_table_font_enabled: CheckMenuItem,
@@ -159,6 +168,7 @@ impl MacMenu {
         .ok();
 
         let recent_menu = Submenu::new("Open Recent", true);
+        let autosave = it.check("Save Automatically", None, Command::Autosave);
         let file = Submenu::new("File", true);
         file.append_items(&[
             &it.item("New Tab", key(CMD, Code::KeyN), Command::NewTab),
@@ -168,6 +178,7 @@ impl MacMenu {
             &it.item("Close Tab", key(CMD, Code::KeyW), Command::CloseTab),
             &it.item("Save", key(CMD, Code::KeyS), Command::Save),
             &it.item("Save As…", key(CMD | SHIFT, Code::KeyS), Command::SaveAs),
+            &autosave,
             &sep(),
             &it.item("Export as PDF…", key(CMD, Code::KeyP), Command::ExportPdf),
             &it.item("Export as Web Page…", None, Command::ExportHtml),
@@ -235,6 +246,8 @@ impl MacMenu {
                 &it.item("Table", None, Command::Table),
                 &it.item("Table Row", None, Command::TableRow),
                 &it.item("Table Column", None, Command::TableColumn),
+                &it.item("Delete Table Row", None, Command::DeleteTableRow),
+                &it.item("Delete Table Column", None, Command::DeleteTableColumn),
                 &sep(),
                 &it.item("Code Block", None, Command::CodeBlock),
                 &it.item("Divider Line", None, Command::Divider),
@@ -254,6 +267,13 @@ impl MacMenu {
         let outline = it.check("Show Outline", None, Command::Outline);
         let dark = it.check("Dark Theme", None, Command::Dark);
         let line_numbers = it.check("Show Line Numbers", None, Command::LineNumbers);
+        let margins = [(PageMargins::Reduced, "Reduced"), (PageMargins::Normal, "Normal"), (PageMargins::Large, "Large")]
+            .map(|(m, label)| (m, it.check(label, None, Command::Margins(m))))
+            .to_vec();
+        let margins_menu = Submenu::new("Page Margins", true);
+        for (_, item) in &margins {
+            margins_menu.append(item).ok();
+        }
         let tables = Submenu::new("Table Layout", true);
         let max_table_lines_enabled = it.check("Limit Maximum Lines", None, Command::MaxTableLinesEnabled);
         let max_table_lines = (1u8..=12).map(|n| (n, it.check(&format!("Maximum Lines: {n}"), None, Command::MaxTableLines(n)))).collect::<Vec<_>>();
@@ -267,7 +287,7 @@ impl MacMenu {
         for (_, v) in &views {
             view.append(v).ok();
         }
-        view.append_items(&[&sep(), &outline, &dark, &line_numbers, &tables, &sep()]).ok();
+        view.append_items(&[&sep(), &outline, &dark, &line_numbers, &margins_menu, &tables, &sep()]).ok();
         for (_, f) in &fonts {
             view.append(f).ok();
         }
@@ -314,6 +334,8 @@ impl MacMenu {
             outline,
             dark,
             line_numbers,
+            autosave,
+            margins,
             max_table_lines_enabled,
             max_table_lines,
             min_table_font_enabled,
@@ -347,6 +369,10 @@ impl MacMenu {
         tick(&self.outline, s.outline);
         tick(&self.dark, s.dark);
         tick(&self.line_numbers, s.line_numbers);
+        tick(&self.autosave, s.autosave);
+        for (m, item) in &self.margins {
+            tick(item, *m == s.margins);
+        }
         tick(&self.max_table_lines_enabled, s.max_table_lines_enabled);
         for (size, item) in &self.max_table_lines { tick(item, *size == s.max_table_lines); }
         tick(&self.min_table_font_enabled, s.min_table_font_enabled);
